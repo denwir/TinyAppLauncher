@@ -1,0 +1,26 @@
+name: Security
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    name: Rust Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust for the audit
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install cargo-audit
+        run: cargo +1.100.1 install cargo-audit --version 0.23.0 --locked
+      - name: Security audit
+        run: cargo +1.100.1 audit
