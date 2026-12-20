@@ -1,0 +1,305 @@
+use applauncher::{
+    background_only, load_config, run_profile_with, save_config, AppEntry, Config, Profile,
+    RunGate, Theme,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn app(name: &str, path: &str) -> AppEntry {
+    AppEntry {
+        name: name.into(),
+        path: PathBuf::from(path),
+    }
+}
+
+fn racing() -> Profile {
+    Profile {
+        id: 7,
+        name: "Симрейсинг — тест".into(),
+        apps: vec![
+            app("A: база", r"C:\Тестовый каталог\A.EXE"),
+            app("B: игра", r"C:\Тестовый каталог\B.lnk"),
+            app("C: оверлей", r"C:\Тестовый каталог\C.exe"),
+        ],
+    }
+}
+
+fn configured() -> Config {
+    Config {
+        primary: Some(7),
+        profiles: vec![
+            racing(),
+            Profile {
+                id: 8,
+                name: "Работа".into(),
+                apps: vec![app("Тест", r"C:\Fixtures\Dummy.exe")],
+            },
+        ],
+        startup: true,
+        theme: Theme::Light,
+        ..Config::default()
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("fixture clock after the Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "applauncher-test-{}-{nanos}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create isolated test directory");
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn dispatch_attempts_each_entry_in_order_and_reports_middle_failure() {
+    let profile = racing();
+    let mut invoked = Vec::new();
+    let result = run_profile_with(&profile, |entry| {
+        invoked.push(entry.path.clone());
+        if entry.name.starts_with("B:") {
+            Err("fixture: target not found".into())
+        } else {
+            Ok(())
+        }
+    });
+    let expected: Vec<_> = profile.apps.iter().map(|app| app.path.clone()).collect();
+
+    assert_eq!(invoked, expected);
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].name, profile.apps[0].name);
+    assert_eq!(result[1].name, profile.apps[1].name);
+    assert_eq!(result[2].name, profile.apps[2].name);
+    assert!(result[0].error.is_none());
+    assert_eq!(
+        result[1].error.as_deref(),
+        Some("fixture: target not found")
+    );
+    assert!(result[2].error.is_none());
+}
+
+#[test]
+fn an_empty_profile_never_invokes_an_application() {
+    let mut profile = racing();
+    profile.apps.clear();
+    let reports = run_profile_with(&profile, |_| panic!("empty profile dispatched a step"));
+    assert!(reports.is_empty());
+}
+
+#[test]
+fn another_dispatch_is_refused_until_the_guard_is_released() {
+    let gate = RunGate::default();
+    let active = gate.try_enter().expect("first dispatch starts");
+    let result = run_profile_with(&racing(), |_| {
+        assert!(gate.try_enter().is_none(), "must not run a second queue");
+        Err("fixture: this step failed".into())
+    });
+    assert_eq!(result.len(), 3);
+    drop(active);
+    assert!(gate.try_enter().is_some(), "guard released after failure");
+}
+
+#[test]
+fn dispatch_guard_does_not_leave_the_gate_locked_after_unwinding() {
+    let gate = RunGate::default();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _active = gate.try_enter().expect("queue entered");
+        panic!("simulated unexpected worker failure");
+    }));
+    assert!(result.is_err());
+    assert!(gate.try_enter().is_some());
+}
+
+#[test]
+fn only_the_exact_lone_background_flag_selects_the_logon_path() {
+    assert!(background_only(["--background"]));
+    assert!(!background_only(std::iter::empty::<&str>()));
+    assert!(!background_only(["--background", "--other"]));
+    assert!(!background_only(["--other", "--background"]));
+    assert!(!background_only(["--Background"]));
+}
+
+#[test]
+fn first_run_defaults_are_empty_and_read_does_not_create_the_file() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let config = load_config(&path).expect("missing config is first-run defaults");
+    assert!(config.profiles.is_empty());
+    assert!(config.primary.is_none());
+    assert!(config.validate().is_ok());
+    assert!(!path.exists());
+}
+
+#[test]
+fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let config = configured();
+    save_config(&path, &config).expect("save valid profile collection");
+    let actual = load_config(&path).expect("load previously saved profiles");
+
+    assert_eq!((actual.version, actual.primary), (config.version, Some(7)));
+    assert!(actual.startup);
+    assert_eq!(actual.theme, Theme::Light);
+    assert_eq!(actual.profiles.len(), 2);
+    assert_eq!(actual.profiles[0].id, 7);
+    assert_eq!(actual.profiles[1].id, 8);
+    assert_eq!(actual.profiles[0].name, config.profiles[0].name);
+    for (before, after) in config.profiles.iter().zip(&actual.profiles) {
+        assert_eq!(before.apps.len(), after.apps.len());
+        for (original, restored) in before.apps.iter().zip(&after.apps) {
+            assert_eq!(original.name, restored.name);
+            assert_eq!(original.path, restored.path);
+        }
+    }
+}
+
+#[test]
+fn invalid_save_keeps_the_last_working_configuration_byte_for_byte() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let mut config = configured();
+    save_config(&path, &config).expect("save working configuration");
+    let old = fs::read(&path).unwrap();
+
+    config.primary = Some(999);
+    assert!(save_config(&path, &config).is_err());
+    assert_eq!(fs::read(&path).unwrap(), old);
+
+    config.primary = Some(7);
+    config.profiles[0].apps.swap(0, 2);
+    save_config(&path, &config).expect("replace config with valid reordered steps");
+    let updated = load_config(&path).expect("open updated configuration");
+    assert_eq!(updated.profiles[0].apps[0].name, "C: оверлей");
+    assert_eq!(updated.profiles[0].apps[2].name, "A: база");
+}
+
+#[test]
+fn corrupted_config_is_not_rewritten_on_load() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let malformed = b"{\"profiles\":[\n";
+    fs::write(&path, malformed).unwrap();
+
+    assert!(load_config(&path).is_err());
+    assert!(save_config(&path, &configured()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
+fn invalid_primary_duplicate_ids_and_unsupported_paths_are_rejected() {
+    let mut config = configured();
+    config.primary = None;
+    assert!(config.validate().is_err());
+
+    config.primary = Some(7);
+    config.profiles[1].id = 7;
+    assert!(config.validate().is_err());
+    config.profiles[1].id = 8;
+
+    for bad_path in [
+        "relative.exe",
+        r"C:relative.exe",
+        r"C:\Fixtures\script.cmd",
+        r"C:\Fixtures\program.exe --arg",
+        r"C:\Fixtures\program.exe:stream.exe",
+        r"\\share\remote.exe",
+        r"C:\Fixtures\..\program.exe",
+    ] {
+        config.profiles[0].apps[0].path = PathBuf::from(bad_path);
+        assert!(
+            config.validate().is_err(),
+            "accepted invalid path: {bad_path}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_schema_version_cannot_be_read_or_silently_replaced() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let config = configured();
+    save_config(&path, &config).expect("fixture config");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["version"] = serde_json::Value::from(config.version + 1);
+    let future = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(&path, &future).unwrap();
+
+    assert!(load_config(&path).is_err());
+    assert!(save_config(&path, &config).is_err());
+    assert_eq!(fs::read(&path).unwrap(), future);
+}
+
+#[test]
+fn concurrent_requests_admit_exactly_one_dispatch() {
+    use std::sync::Barrier;
+    const WORKERS: usize = 6;
+    let gate = RunGate::default();
+    let before = Barrier::new(WORKERS);
+    let after = Barrier::new(WORKERS);
+    let winners = AtomicU64::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                before.wait();
+                let active = gate.try_enter();
+                if active.is_some() {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                }
+                // Even if this worker won, it cannot drop the guard until all
+                // workers have attempted to enter the same active interval.
+                after.wait();
+                drop(active);
+            });
+        }
+    });
+    assert_eq!(winners.load(Ordering::Relaxed), 1);
+    assert!(
+        gate.try_enter().is_some(),
+        "open again after workers finish"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_failed_replacement_preserves_old_config_and_cleans_temp_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let mut config = configured();
+    save_config(&path, &config).expect("working config");
+    let original = fs::read(&path).unwrap();
+
+    const FILE_SHARE_READ: u32 = 1;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .expect("fixture holds destination open without share-delete");
+    config.startup = false;
+    assert!(save_config(&path, &config).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    drop(lock);
+
+    save_config(&path, &config).expect("replacement works after releasing destination");
+    assert!(!load_config(&path).unwrap().startup);
+}
