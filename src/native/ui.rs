@@ -1,12 +1,10 @@
 use super::*;
-use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::{
     System::Registry::*,
-    UI::{
-        Accessibility::HIGHCONTRASTW,
-        Controls::{Dialogs::*, *},
-    },
+    UI::{Accessibility::HIGHCONTRASTW, Controls::*},
 };
+#[path = "ui_add_app.rs"]
+pub(super) mod add_app;
 #[path = "ui_icons.rs"]
 mod icons;
 #[path = "ui_motion.rs"]
@@ -33,10 +31,14 @@ const AUTOSTART_LABEL: usize = 44;
 const PATH: usize = 45;
 const APP_NAME: usize = 46;
 const BROWSE: usize = 47;
-const COMMIT_APP: usize = 48;
-const ABORT_APP: usize = 49;
+const COMMIT_APP: usize = IDOK as usize;
+const ABORT_APP: usize = IDCANCEL as usize;
 const PATH_LABEL: usize = 50;
 const NAME_LABEL: usize = 51;
+const ADD_TITLE: usize = 66;
+const ADD_DESC: usize = 67;
+const ADD_HINT: usize = 68;
+const ADD_CLOSE: usize = 69;
 const HINT: usize = 52;
 const MARK: usize = 53;
 const PRIMARY: usize = 18;
@@ -46,6 +48,12 @@ const FOOT: usize = 56;
 const APP_LIST_EMPTY: usize = 57;
 const APPEARANCE: usize = 58;
 const PLACE_VALUE: usize = 59;
+pub(super) const PLACEMENTS: [(WidgetPlacement, &str); 4] = [
+    (WidgetPlacement::Left, "Слева"),
+    (WidgetPlacement::Right, "Справа"),
+    (WidgetPlacement::BeforeIcons, "Перед значками"),
+    (WidgetPlacement::NextToIcons, "Рядом со значками"),
+];
 const GENERAL_HINT: usize = 60;
 const ROW_MINUS: usize = 22;
 const ROW_UP: usize = 23;
@@ -95,7 +103,7 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     ),
     (STARTUP, "BUTTON", "Автозапуск", BTN),
     (PLACE, "STATIC", "Размещение кнопки", LABEL),
-    (PLACE_VALUE, "STATIC", "Основная панель", LABEL),
+    (PLACE_VALUE, "BUTTON", "Справа", BTN),
     (APPEARANCE, "STATIC", "ВНЕШНИЙ ВИД", LABEL),
     (
         GENERAL_HINT,
@@ -106,13 +114,6 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     (THEME_LABEL, "STATIC", "Тема", LABEL),
     (THEME, "BUTTON", "Как в Windows", BTN),
     (BACK_TO_LIST, "BUTTON", "←  К профилям", BTN),
-    (PATH_LABEL, "STATIC", "Путь к приложению или ярлыку", LABEL),
-    (PATH, "EDIT", "", EDIT),
-    (BROWSE, "BUTTON", "Обзор…", BTN),
-    (NAME_LABEL, "STATIC", "Название в списке", LABEL),
-    (APP_NAME, "EDIT", "", EDIT),
-    (ABORT_APP, "BUTTON", "Отмена", BTN),
-    (COMMIT_APP, "BUTTON", "Добавить", BTN),
     (FOOT, "STATIC", "", LABEL),
     (NOTE, "STATIC", "", LABEL),
     (RUN, "BUTTON", "▷  Запустить профиль", BTN),
@@ -124,7 +125,6 @@ enum Page {
     #[default]
     Profiles,
     General,
-    Add,
 }
 thread_local! {
     static PAGE:Cell<Page>=const{Cell::new(Page::Profiles)};
@@ -373,9 +373,7 @@ impl State {
                 null(),
             );
         }
-        for (id, len) in [(NAME, 160), (APP_NAME, 160), (PATH, 32766)] {
-            self.list(id, EM_SETLIMITTEXT, len, 0);
-        }
+        self.list(NAME, EM_SETLIMITTEXT, 160, 0);
         windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
         icons::attach(self.host);
         motion::attach(self.ctl(STARTUP));
@@ -394,14 +392,12 @@ impl State {
         for (id, ht) in [(PROFILES, 65), (APPS, 59)] {
             self.list(id, LB_SETITEMHEIGHT, 0, (ht * d / 96) as isize);
         }
-        for id in [NAME, APP_NAME, PATH] {
-            self.list(
-                id,
-                EM_SETMARGINS,
-                3,
-                (((9 * d / 96) << 16) | (9 * d / 96)) as isize,
-            );
-        }
+        self.list(
+            NAME,
+            EM_SETMARGINS,
+            3,
+            (((9 * d / 96) << 16) | (9 * d / 96)) as isize,
+        );
         if !self.font.is_null() {
             DeleteObject(self.font);
         }
@@ -534,14 +530,14 @@ impl State {
                 pos(33, width - 224, height - 48, 86, 34);
                 pos(SAVE, width - 130, height - 48, 106, 34);
             }
-        } else if page == Page::General {
+        } else {
             pos(TITLE, x, 20, area, 46);
             pos(DESC, x, 69, area, 24);
             pos(SECTION, x, 106, area, 24);
             pos(AUTOSTART_LABEL, x, 142, area - 98, 68);
             pos(STARTUP, width - 122, 142, 98, 68);
-            pos(PLACE, x, 210, area - 144, 65);
-            pos(PLACE_VALUE, width - 171, 210, 144, 65);
+            pos(PLACE, x, 210, area - 172, 65);
+            pos(PLACE_VALUE, width - 199, 210, 172, 65);
             pos(APPEARANCE, x, 289, area, 26);
             pos(THEME_LABEL, x, 326, area - 152, 64);
             pos(THEME, width - 179, 326, 152, 64);
@@ -550,20 +546,6 @@ impl State {
             }
             pos(33, width - 224, height - 48, 86, 34);
             pos(SAVE, width - 130, height - 48, 106, 34);
-        } else {
-            let form = area.min(515);
-            let left = x + (area - form) / 2;
-            let top = ((foot - 300) / 3).clamp(35, 90);
-            pos(TITLE, left, top, form, 38);
-            pos(DESC, left, top + 42, form, 31);
-            pos(PATH_LABEL, left, top + 91, form, 23);
-            pos(PATH, left, top + 121, form - 99, 35);
-            pos(BROWSE, left + form - 90, top + 121, 90, 35);
-            pos(NAME_LABEL, left, top + 174, form, 23);
-            pos(APP_NAME, left, top + 204, form, 35);
-            pos(HINT, left, top + 249, form, 26);
-            pos(ABORT_APP, width - 232, height - 48, 90, 34);
-            pos(COMMIT_APP, width - 134, height - 48, 110, 34);
         }
         let foot_width = if page == Page::Profiles && !self.draft.profiles.is_empty() {
             width - 420
@@ -698,12 +680,6 @@ impl State {
                 "WINDOWS".to_string(),
                 "",
             ),
-            Page::Add => (
-                "Добавить приложение",
-                "Укажите программу или ярлык, который нужно запускать.",
-                String::new(),
-                "Новая запись появится в конце списка.",
-            ),
             Page::Profiles => {
                 if let Some(p) = p {
                     (
@@ -769,6 +745,13 @@ impl State {
                 },
             ),
             (
+                PLACE_VALUE,
+                PLACEMENTS
+                    .iter()
+                    .find(|(position, _)| *position == self.draft.widget_placement)
+                    .map_or("Справа", |(_, label)| label),
+            ),
+            (
                 EMPTY,
                 if editable {
                     "Профилей пока нет"
@@ -785,7 +768,17 @@ impl State {
         if let Some(err) = &self.load_error {
             self.label(NOTE, &format!("Исходный файл не изменён: {err}"));
         }
-        for id in [14, NEW_PROFILE, 21, STARTUP, THEME, SAVE, MORE, PRIMARY] {
+        for id in [
+            14,
+            NEW_PROFILE,
+            21,
+            STARTUP,
+            PLACE_VALUE,
+            THEME,
+            SAVE,
+            MORE,
+            PRIMARY,
+        ] {
             EnableWindow(self.ctl(id), editable as i32);
         }
         EnableWindow(self.ctl(RUN), p.is_some_and(|p| !p.apps.is_empty()) as i32);
@@ -825,6 +818,27 @@ impl State {
     pub(super) unsafe fn may_close(&self) -> bool {
         self.config == self.draft || confirm(self.host, "Отменить несохранённые изменения?")
     }
+    pub(super) unsafe fn set_widget_placement(&mut self, placement: WidgetPlacement) {
+        if self.load_error.is_some() {
+            self.open();
+            return;
+        }
+        if self.config.widget_placement != placement {
+            let mut saved = self.config.clone();
+            saved.widget_placement = placement;
+            if let Err(message) = save_config(&self.path, &saved) {
+                error(self.host, &message);
+                return;
+            }
+            self.config = saved;
+            request_recheck();
+        }
+        self.draft.widget_placement = placement;
+        if self.ready {
+            self.update_page();
+            self.layout();
+        }
+    }
     unsafe fn save(&mut self) {
         if self.load_error.is_some() {
             error(self.host,&format!("Исходные настройки сохранены. Исправьте или переместите файл и перезапустите AppLauncher:\n{}",self.path.display()));
@@ -850,40 +864,13 @@ impl State {
             error(self.host, &e);
             return;
         }
+        let placement_changed = self.config.widget_placement != self.draft.widget_placement;
         self.config = self.draft.clone();
+        if placement_changed {
+            request_recheck();
+        }
         self.refresh();
         self.set_status("Настройки сохранены.");
-    }
-    unsafe fn pick(&self) -> Option<AppEntry> {
-        let mut buf = vec![0u16; 32768];
-        let filter: Vec<u16> = "Приложения (*.exe; *.lnk)\0*.exe;*.lnk\0\0"
-            .encode_utf16()
-            .collect();
-        let title = w("Добавить приложение");
-        let mut of: OPENFILENAMEW = std::mem::zeroed();
-        of.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-        of.hwndOwner = self.host;
-        of.lpstrFilter = filter.as_ptr();
-        of.lpstrFile = buf.as_mut_ptr();
-        of.nMaxFile = buf.len() as u32;
-        of.lpstrTitle = title.as_ptr();
-        of.Flags = OFN_EXPLORER
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_NOCHANGEDIR
-            | OFN_NODEREFERENCELINKS;
-        if GetOpenFileNameW(&mut of) == 0 {
-            return None;
-        }
-        let path = PathBuf::from(std::ffi::OsString::from_wide(
-            &buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())],
-        ));
-        if !valid_app_path(&path) {
-            error(self.host, "Выберите локальный файл EXE или LNK.");
-            return None;
-        }
-        let name = path.file_stem()?.to_string_lossy().to_string();
-        Some(AppEntry { name, path })
     }
     unsafe fn actions_menu(&self, which: usize, items: &[(usize, &str, bool)]) -> usize {
         let menu = CreatePopupMenu();
@@ -917,54 +904,6 @@ impl State {
         self.layout();
         SetFocus(self.ctl(NAME));
         self.list(NAME, EM_SETSEL, 0, -1);
-    }
-    unsafe fn add_page(&mut self) {
-        if self.draft.profiles.get(self.sel).is_none() {
-            return;
-        }
-        self.label(PATH, "");
-        self.label(APP_NAME, "");
-        RENAMING.set(false);
-        PAGE.set(Page::Add);
-        self.set_status("");
-        self.update_page();
-        self.layout();
-        SetFocus(self.ctl(BROWSE));
-    }
-    unsafe fn finish_add(&mut self) {
-        let name = text(self.ctl(APP_NAME));
-        let name = name.trim();
-        let path = PathBuf::from(text(self.ctl(PATH)).trim());
-        if !valid_app_path(&path) {
-            error(
-                self.host,
-                "Выберите локальный абсолютный путь к EXE или LNK.",
-            );
-            return;
-        }
-        if name.is_empty() || name.chars().count() > 160 || name.chars().any(char::is_control) {
-            error(
-                self.host,
-                "Укажите название приложения длиной от 1 до 160 символов.",
-            );
-            return;
-        }
-        let Some(p) = self.draft.profiles.get_mut(self.sel) else {
-            return;
-        };
-        if p.apps.len() >= 256 {
-            error(self.host, "Достигнут предел приложений.");
-            return;
-        }
-        p.apps.push(AppEntry {
-            name: name.into(),
-            path,
-        });
-        let i = p.apps.len() - 1;
-        PAGE.set(Page::Profiles);
-        self.sync_profiles();
-        self.refresh_apps(Some(i));
-        SetFocus(self.ctl(APPS));
     }
     pub(super) unsafe fn command(&mut self, id: usize, event: usize) {
         if self.load_error.is_some()
@@ -1069,17 +1008,9 @@ impl State {
                     self.refresh();
                 }
             }
-            21 => self.add_page(),
-            BROWSE => {
-                if let Some(a) = self.pick() {
-                    self.label(PATH, &a.path.to_string_lossy());
-                    self.label(APP_NAME, &a.name);
-                    SetFocus(self.ctl(APP_NAME));
-                    self.list(APP_NAME, EM_SETSEL, 0, -1);
-                }
+            21 => {
+                PostMessageW(self.host, ADD_APPLICATION, 0, 0);
             }
-            ABORT_APP => self.show_profiles(),
-            COMMIT_APP => self.finish_add(),
             ROW_MINUS if event != 2 => {
                 if self.actions_menu(ROW_MINUS, &[(ROW_MINUS, "Убрать из профиля", true)])
                     == ROW_MINUS
@@ -1126,6 +1057,20 @@ impl State {
                 self.update_page();
                 self.layout();
             }
+            PLACE_VALUE => {
+                let items = std::array::from_fn::<_, { PLACEMENTS.len() }, _>(|i| {
+                    (64 + i, PLACEMENTS[i].1, true)
+                });
+                let selected = self.actions_menu(PLACE_VALUE, &items);
+                if let Some((position, _)) =
+                    selected.checked_sub(64).and_then(|i| PLACEMENTS.get(i))
+                {
+                    self.draft.widget_placement = *position;
+                    self.set_status("");
+                    self.update_page();
+                    self.layout();
+                }
+            }
             THEME => {
                 let selected = self.actions_menu(
                     THEME,
@@ -1146,7 +1091,6 @@ impl State {
                 self.update_page();
                 self.apply_theme();
             }
-            SAVE if PAGE.get() == Page::Add => self.finish_add(),
             SAVE => self.save(),
             RUN if PAGE.get() == Page::Profiles => {
                 if let Err(e) = self.draft.validate() {
@@ -1169,5 +1113,39 @@ impl State {
             34 if self.may_close() => PostQuitMessage(0),
             _ => {}
         }
+    }
+}
+
+pub(super) unsafe fn add_application(owner: HWND) {
+    if add_app::is_open() {
+        add_app::focus();
+        return;
+    }
+    let mut profile = None;
+    with(|s| {
+        if s.ready && s.load_error.is_none() && PAGE.get() == Page::Profiles {
+            profile = s.draft.profiles.get(s.sel).map(|p| (p.id, p.apps.len()));
+        }
+    });
+    let Some((id, count)) = profile else {
+        return;
+    };
+    if count >= 256 {
+        error(owner, "Достигнут предел приложений.");
+        return;
+    }
+    let previous_focus = GetFocus();
+    if let Some(entry) = add_app::show(owner) {
+        with(|s| {
+            if let Some(p) = s.draft.profiles.get_mut(s.sel).filter(|p| p.id == id) {
+                p.apps.push(entry);
+                let i = p.apps.len() - 1;
+                s.sync_profiles();
+                s.refresh_apps(Some(i));
+                SetFocus(s.ctl(APPS));
+            }
+        });
+    } else if !previous_focus.is_null() && IsChild(owner, previous_focus) != 0 {
+        SetFocus(previous_focus);
     }
 }

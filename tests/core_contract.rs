@@ -1,6 +1,6 @@
 use applauncher::{
     background_only, load_config, run_profile_with, save_config, AppEntry, Config, Profile,
-    RunGate, Theme,
+    RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ fn configured() -> Config {
         ],
         startup: true,
         theme: Theme::Light,
+        widget_placement: WidgetPlacement::BeforeIcons,
         ..Config::default()
     }
 }
@@ -158,6 +159,7 @@ fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
     assert_eq!((actual.version, actual.primary), (config.version, Some(7)));
     assert!(actual.startup);
     assert_eq!(actual.theme, Theme::Light);
+    assert_eq!(actual.widget_placement, WidgetPlacement::BeforeIcons);
     assert_eq!(actual.profiles.len(), 2);
     assert_eq!(actual.profiles[0].id, 7);
     assert_eq!(actual.profiles[1].id, 8);
@@ -169,6 +171,20 @@ fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
             assert_eq!(original.path, restored.path);
         }
     }
+}
+
+#[test]
+fn older_config_keeps_the_existing_right_placement() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let config = configured();
+    let mut json = serde_json::to_value(&config).unwrap();
+    json.as_object_mut().unwrap().remove("widget_placement");
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let actual = load_config(&path).unwrap();
+    assert_eq!(actual.widget_placement, WidgetPlacement::Right);
+    assert_eq!(actual.profiles, config.profiles);
 }
 
 #[test]

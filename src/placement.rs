@@ -1,7 +1,10 @@
 //! An overlay is never a child of Explorer. Incomplete/changed shell evidence means no button.
 use crate::native::w;
-use applauncher::{verified_slot_near_tray, Rect};
-use std::ptr::{null, null_mut};
+use applauncher::{verified_widget_slot, Rect, WidgetPlacement};
+use std::{
+    collections::HashSet,
+    ptr::{null, null_mut},
+};
 use windows::{
     core::Interface,
     Win32::{
@@ -12,10 +15,13 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::*,
     },
-    System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+    System::{
+        Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+        Threading::GetCurrentProcessId,
+    },
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 fn r(a: RECT) -> Rect {
@@ -43,20 +49,130 @@ unsafe fn pid(h: HWND) -> u32 {
     GetWindowThreadProcessId(h, &mut p);
     p
 }
-/// A foreground window entirely above the work-area boundary cannot obstruct
-/// the badge. Extended frame bounds exclude the usual invisible resize border.
-pub(crate) unsafe fn foreground_covers_panel(hwnd: HWND, shell: HWND) -> bool {
-    if hwnd.is_null() || IsWindow(shell) == 0 {
-        return true;
-    }
-    if hwnd == shell || hwnd == GetShellWindow() {
+pub(crate) unsafe fn window_bounds(hwnd: HWND) -> Option<Rect> {
+    winrect(hwnd).filter(|b| b.valid())
+}
+
+unsafe fn popup_passes_mouse(hwnd: HWND) -> bool {
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if style & WS_EX_LAYERED == 0 {
         return false;
     }
-    let Some(panel) = winrect(shell) else {
+    if style & WS_EX_TRANSPARENT != 0 {
         return true;
+    }
+    let mut alpha = u8::MAX;
+    let mut flags = 0;
+    GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0
+        && flags & LWA_ALPHA != 0
+        && alpha == 0
+}
+
+unsafe fn popup_bounds(hwnd: HWND, shell: HWND, panel: Rect) -> Option<Rect> {
+    if hwnd == GetShellWindow()
+        || hwnd == GetDesktopWindow()
+        || pid(hwnd) == GetCurrentProcessId()
+        || IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || GetAncestor(hwnd, GA_ROOT) != hwnd
+    {
+        return None;
+    }
+    let b = frame_bounds(hwnd).filter(|b| b.valid() && b.intersects(panel))?;
+    // Click-through layers can span the whole screen. Explorer still has to
+    // own every sampled point, and the UIA proof still checks the candidate.
+    if popup_passes_mouse(hwnd) {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+    {
+        return None;
+    }
+    if pid(hwnd) == pid(shell) {
+        let mut class = [0; 32];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) as usize;
+        if class[..len].iter().copied().eq("WorkerW".encode_utf16()) {
+            return None;
+        }
+    }
+    Some(b)
+}
+
+unsafe fn windows_above(shell: HWND) -> Option<HashSet<isize>> {
+    if IsWindow(shell) == 0 {
+        return None;
+    }
+    let mut above = HashSet::new();
+    let mut current = shell;
+    // Bound the walk. Z order can change while another process is enumerating it.
+    for _ in 0..512 {
+        current = GetWindow(current, GW_HWNDPREV);
+        if current.is_null() {
+            return Some(above);
+        }
+        if current == shell || !above.insert(current as isize) {
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) unsafe fn foreign_taskbar_child(hwnd: HWND, shell: HWND) -> bool {
+    hwnd != shell && GetAncestor(hwnd, GA_ROOT) == shell && pid(hwnd) != pid(shell)
+}
+
+unsafe fn foreign_child_bounds(hwnd: HWND, shell: HWND, panel: Rect) -> Option<Rect> {
+    if IsWindowVisible(hwnd) == 0 || !foreign_taskbar_child(hwnd, shell) {
+        return None;
+    }
+    window_bounds(hwnd).filter(|b| b.intersects(panel))
+}
+
+pub(crate) unsafe fn overlay_bounds(hwnd: HWND, shell: HWND, panel: Rect) -> Option<Rect> {
+    if foreign_taskbar_child(hwnd, shell) {
+        return foreign_child_bounds(hwnd, shell, panel);
+    }
+    let bounds = popup_bounds(hwnd, shell, panel)?;
+    windows_above(shell)
+        .is_none_or(|above| above.contains(&(hwnd as isize)))
+        .then_some(bounds)
+}
+
+pub(crate) unsafe fn panel_overlays(shell: HWND, panel: Rect) -> Option<Vec<(isize, Rect)>> {
+    struct Scan {
+        shell: HWND,
+        panel: Rect,
+        found: Vec<(isize, Rect)>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        let scan = &mut *(data as *mut Scan);
+        if let Some(b) = foreign_child_bounds(hwnd, scan.shell, scan.panel) {
+            scan.found.push((hwnd as isize, b));
+        }
+        1
+    }
+    let mut scan = Scan {
+        shell,
+        panel,
+        found: windows_above(shell)?
+            .into_iter()
+            .filter_map(|h| popup_bounds(h as HWND, shell, panel).map(|bounds| (h, bounds)))
+            .collect(),
     };
+    EnumChildWindows(shell, Some(visit), (&mut scan as *mut Scan) as LPARAM);
+    (IsWindow(shell) != 0).then_some(scan.found)
+}
+// Extended frame bounds exclude the usual invisible resize border.
+unsafe fn frame_bounds(hwnd: HWND) -> Option<Rect> {
     let mut bounds = RECT::default();
-    let rect = if DwmGetWindowAttribute(
+    if DwmGetWindowAttribute(
         hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS as u32,
         (&mut bounds as *mut RECT).cast(),
@@ -66,18 +182,40 @@ pub(crate) unsafe fn foreground_covers_panel(hwnd: HWND, shell: HWND) -> bool {
         Some(r(bounds))
     } else {
         winrect(hwnd)
+    }
+}
+
+pub(crate) unsafe fn foreground_blocks_taskbar(hwnd: HWND, shell: HWND) -> bool {
+    if hwnd.is_null() || IsWindow(shell) == 0 {
+        return true;
+    }
+    if GetAncestor(hwnd, GA_ROOT) == shell || hwnd == GetShellWindow() {
+        return false;
+    }
+    let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONULL);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
     };
-    // Empty/error is not evidence that the window cannot cover the taskbar.
-    rect.is_none_or(|visible| !visible.valid() || visible.intersects(panel))
+    if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+        return true;
+    }
+    // Reserve panel-wide blocking for fullscreen. Ordinary overlap is checked
+    // against candidate slots, so a safe adjacent space remains available.
+    winrect(hwnd).is_none_or(|bounds| !bounds.valid() || bounds.contains(r(info.rcMonitor)))
 }
 type Slot = (i32, i32, i32, i32);
-pub fn probe() -> Result<Slot, &'static str> {
+pub(crate) fn slot_padding(dpi: i32) -> i32 {
+    (6 * dpi + 48) / 96
+}
+
+pub fn probe(placement: WidgetPlacement) -> Result<Slot, &'static str> {
     unsafe {
         if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
             return Err("com");
         }
         let mut reason = "shell";
-        let result = inspect(&mut reason);
+        let result = inspect(placement, &mut reason);
         CoUninitialize();
         result
             .map(|b| (b.left, b.top, b.right - b.left, b.bottom - b.top))
@@ -103,7 +241,65 @@ fn neutral(t: UIA_CONTROLTYPE_ID) -> bool {
     ]
     .contains(&t)
 }
-unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
+fn protected_slot(slot: Rect, padding: i32) -> Rect {
+    Rect {
+        left: slot.left - padding,
+        right: slot.right + padding,
+        ..slot
+    }
+}
+
+fn sample_points(rect: Rect) -> [POINT; 9] {
+    let xs = [
+        rect.left,
+        rect.left + (rect.right - rect.left) / 2,
+        rect.right - 1,
+    ];
+    let ys = [
+        rect.top,
+        rect.top + (rect.bottom - rect.top) / 2,
+        rect.bottom - 1,
+    ];
+    std::array::from_fn(|i| POINT {
+        x: xs[i / 3],
+        y: ys[i % 3],
+    })
+}
+
+unsafe fn native_slot(
+    shell: HWND,
+    panel: Rect,
+    group: Rect,
+    tray: Rect,
+    (size, padding): (i32, i32),
+    occupied: &mut Vec<Rect>,
+    placement: WidgetPlacement,
+) -> Result<Rect, &'static str> {
+    let mut reason = "no-gap";
+    for _ in 0..8 {
+        let slot = verified_widget_slot(panel, group, tray, occupied, size, padding, placement)
+            .ok_or(reason)?;
+        let protected = protected_slot(slot, padding);
+        let hit = sample_points(protected).into_iter().find_map(|p| {
+            let h = WindowFromPoint(p);
+            (h.is_null() || GetAncestor(h, GA_ROOT) != shell).then_some((h, p))
+        });
+        let Some((h, p)) = hit else {
+            return Ok(slot);
+        };
+        reason = "native-hit";
+        // A window can receive input in an invisible resize border beyond its
+        // DWM frame. Treat the observed input bounds as an obstruction.
+        let bounds = window_bounds(h).ok_or(reason)?;
+        if !(bounds.left <= p.x && p.x < bounds.right && bounds.top <= p.y && p.y < bounds.bottom) {
+            return Err(reason);
+        }
+        occupied.push(bounds);
+    }
+    Err(reason)
+}
+
+unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<Rect> {
     let shell = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     let explorer_pid = pid(shell);
     if shell.is_null()
@@ -116,12 +312,21 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
     let panel = winrect(shell)?;
     let mut ab: APPBARDATA = std::mem::zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
-    *reason = "appbar";
-    if SHAppBarMessage(ABM_GETSTATE, &mut ab) & 1 != 0
-        || SHAppBarMessage(ABM_GETTASKBARPOS, &mut ab) == 0
-        || ab.uEdge != ABE_BOTTOM
-        || r(ab.rc) != panel
-    {
+    ab.hWnd = shell;
+    *reason = "appbar-auto-hide";
+    if SHAppBarMessage(ABM_GETSTATE, &mut ab) & ABS_AUTOHIDE as usize != 0 {
+        return None;
+    }
+    *reason = "appbar-position-unavailable";
+    if SHAppBarMessage(ABM_GETTASKBARPOS, &mut ab) == 0 {
+        return None;
+    }
+    *reason = "appbar-other-edge";
+    if ab.uEdge != ABE_BOTTOM {
+        return None;
+    }
+    *reason = "appbar-geometry-mismatch";
+    if r(ab.rc) != panel {
         return None;
     }
     *reason = "monitor";
@@ -137,7 +342,8 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
         return None;
     }
     let screen = r(mi.rcMonitor);
-    if panel.left != screen.left
+    if mi.dwFlags & MONITORINFOF_PRIMARY == 0
+        || panel.left != screen.left
         || panel.right != screen.right
         || panel.bottom != screen.bottom
         || panel.top != mi.rcWork.bottom
@@ -145,11 +351,7 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
         return None;
     }
     *reason = "foreground";
-    let fg = GetForegroundWindow();
-    if fg.is_null() {
-        return None;
-    }
-    if fg != GetShellWindow() && fg != shell && winrect(fg)?.contains(screen) {
+    if foreground_blocks_taskbar(GetForegroundWindow(), shell) {
         return None;
     }
     *reason = "tray";
@@ -194,7 +396,12 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
     }
     let mut nodes = Vec::new();
     let mut buttons = Vec::new();
-    let mut occupied = Vec::new();
+    let walker = ui.RawViewWalker().ok()?;
+    *reason = "native-windows";
+    let mut occupied: Vec<_> = panel_overlays(shell, panel)?
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect();
     for i in 0..count {
         let el = all.GetElement(i).ok()?;
         if el.CachedIsOffscreen().ok()?.as_bool() {
@@ -224,8 +431,8 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
             }
             buttons.push(b);
         }
-        // Only the two inert full-panel panes observed for modern Explorer. Read their
-        // properties from one cached snapshot, not from stale live child proxies.
+        // Known inert full-panel panes. A composition bridge must belong to
+        // this exact Explorer window in both the native and raw UIA trees.
         let structural = owner == explorer_pid as i32
             && t == UIA_PaneControlTypeId
             && b == panel
@@ -235,6 +442,16 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
                 }
                 "Taskbar.TaskbarFrameAutomationPeer" => {
                     el.CachedAutomationId().ok()? == "TaskbarFrame"
+                }
+                "Windows.UI.Composition.DesktopWindowContentBridge" => {
+                    let hwnd = el.CachedNativeWindowHandle().ok()?.0;
+                    hwnd != shell
+                        && GetAncestor(hwnd, GA_ROOT) == shell
+                        && el.CachedAutomationId().ok()?.is_empty()
+                        && ui
+                            .CompareElements(&walker.GetParentElement(&el).ok()?, &root)
+                            .ok()?
+                            .as_bool()
                 }
                 _ => false,
             }
@@ -265,81 +482,96 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
     }
     *reason = "task-buttons";
     let last = *buttons.iter().max_by_key(|r| r.right)?;
+    let group = Rect {
+        left: buttons.iter().map(|r| r.left).min()?,
+        top: buttons.iter().map(|r| r.top).min()?,
+        bottom: buttons.iter().map(|r| r.bottom).max()?,
+        ..last
+    };
     let dpi = GetDpiForWindow(shell) as i32;
     if !(72..=480).contains(&dpi) {
         return None;
     }
     let sz = (34 * dpi + 48) / 96;
-    let pad = (6 * dpi + 48) / 96;
-    *reason = "no-gap";
-    // Start next to the notification area (outside it), not in the strip immediately
-    // adjacent to the task list: adjacent tools may already occupy that strip.
-    let slot = verified_slot_near_tray(panel, last, tray, &occupied, sz, pad)?;
-    let padded = Rect {
-        left: slot.left - pad,
-        right: slot.right + pad,
-        ..slot
+    let pad = slot_padding(dpi);
+    let slot = match native_slot(
+        shell,
+        panel,
+        group,
+        tray,
+        (sz, pad),
+        &mut occupied,
+        placement,
+    ) {
+        Ok(slot) => slot,
+        Err(why) => {
+            *reason = why;
+            return None;
+        }
     };
-    let xs = [
-        padded.left,
-        (padded.left + padded.right) / 2,
-        padded.right - 1,
-    ];
-    let ys = [slot.top, (slot.top + slot.bottom) / 2, slot.bottom - 1];
+    let padded = protected_slot(slot, pad);
     let mut root_backed = false;
     let mut backing = None;
-    for x in xs {
-        for y in ys {
-            *reason = "native-hit";
-            let h = WindowFromPoint(POINT { x, y });
-            if h.is_null() || GetAncestor(h, GA_ROOT) != shell {
-                return None;
-            }
+    for POINT { x, y } in sample_points(padded) {
+        *reason = "native-hit";
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_null() || GetAncestor(h, GA_ROOT) != shell {
+            return None;
+        }
+        *reason = "automation-hit";
+        let desktop = ui.ElementFromPoint(windows::Win32::Foundation::POINT { x, y });
+        let e = match desktop {
+            Ok(element) if element.CurrentProcessId().ok() == Some(explorer_pid as i32) => element,
+            // Desktop UIA can see an invisible window above the taskbar.
+            // A direct hit on the specific Shell HWND allows us to use its
+            // own provider. The full raw subtree is still checked below.
+            _ if h == shell => root.clone(),
+            _ => return None,
+        };
+        if e.CurrentProcessId().ok()? != explorer_pid as i32
+            || !neutral(e.CurrentControlType().ok()?)
+        {
+            return None;
+        }
+        *reason = "unknown-backing";
+        let cl = e.CurrentClassName().ok()?.to_string();
+        let id = e.CurrentAutomationId().ok()?.to_string();
+        let shell_back = h == shell
+            && cl == "Shell_TrayWnd"
+            && ui.CompareElements(&root, &e).ok()?.as_bool()
+            && ur(e.CurrentBoundingRectangle().ok()?) == panel;
+        // The taskbar window itself can take focus. Focusable controls inside
+        // its verified subtree are still treated as occupied or unknown.
+        if !shell_back && e.CurrentIsKeyboardFocusable().ok()?.as_bool() {
             *reason = "automation-hit";
-            let e = ui
-                .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
-                .ok()?;
-            if e.CurrentProcessId().ok()? != explorer_pid as i32
-                || !neutral(e.CurrentControlType().ok()?)
-                || e.CurrentIsKeyboardFocusable().ok()?.as_bool()
-            {
+            return None;
+        }
+        if !shell_back
+            && !matches!(
+                cl.as_str(),
+                "Taskbar.TaskbarFrame"
+                    | "TaskbarFrame"
+                    | "Taskbar.TaskbarFrameAutomationPeer"
+                    | "Taskbar.TaskbarBackground"
+            )
+            && id != "TaskbarFrame"
+        {
+            return None;
+        }
+        if !ur(e.CurrentBoundingRectangle().ok()?).contains(padded) {
+            return None;
+        }
+        if let Some(first) = &backing {
+            if !ui.CompareElements(first, &e).ok()?.as_bool() {
                 return None;
             }
-            *reason = "unknown-backing";
-            let cl = e.CurrentClassName().ok()?.to_string();
-            let id = e.CurrentAutomationId().ok()?.to_string();
-            let shell_back = h == shell
-                && cl == "Shell_TrayWnd"
-                && ui.CompareElements(&root, &e).ok()?.as_bool()
-                && ur(e.CurrentBoundingRectangle().ok()?) == panel;
-            if !shell_back
-                && !matches!(
-                    cl.as_str(),
-                    "Taskbar.TaskbarFrame"
-                        | "TaskbarFrame"
-                        | "Taskbar.TaskbarFrameAutomationPeer"
-                        | "Taskbar.TaskbarBackground"
-                )
-                && id != "TaskbarFrame"
-            {
-                return None;
-            }
-            if !ur(e.CurrentBoundingRectangle().ok()?).contains(padded) {
-                return None;
-            }
-            if let Some(first) = &backing {
-                if !ui.CompareElements(first, &e).ok()?.as_bool() {
-                    return None;
-                }
-            } else {
-                root_backed = shell_back;
-                backing = Some(e)
-            }
+        } else {
+            root_backed = shell_back;
+            backing = Some(e)
         }
     }
     *reason = "backing-ancestry";
     let mut ancestry = vec![backing?];
-    let walker = ui.RawViewWalker().ok()?;
     for _ in 0..32 {
         let cur = ancestry.last()?;
         if ui.CompareElements(cur, &root).ok()?.as_bool() {
@@ -432,11 +664,64 @@ unsafe fn inspect(reason: &mut &'static str) -> Option<Rect> {
         }
     }
     *reason = "changed";
-    if foreground_covers_panel(GetForegroundWindow(), shell)
+    if foreground_blocks_taskbar(GetForegroundWindow(), shell)
         || winrect(shell)? != panel
         || winrect(tray_hwnd)? != tray
+        || panel_overlays(shell, panel)?
+            .iter()
+            .any(|(_, b)| b.intersects(padded))
     {
         return None;
     }
     Some(slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_click_through_or_fully_transparent_layers_are_ignored() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let unknown_alpha = popup_passes_mouse(hwnd);
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 0, LWA_COLORKEY), 0);
+            let color_key_only = popup_passes_mouse(hwnd);
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 64, LWA_ALPHA), 0);
+            let translucent = popup_passes_mouse(hwnd);
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA), 0);
+            let invisible = popup_passes_mouse(hwnd);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize,
+            );
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA), 0);
+            let click_through = popup_passes_mouse(hwnd);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, WS_EX_TRANSPARENT as isize);
+            let non_layered = popup_passes_mouse(hwnd);
+            DestroyWindow(hwnd);
+
+            assert!(!unknown_alpha);
+            assert!(!color_key_only);
+            assert!(!translucent);
+            assert!(invisible);
+            assert!(click_through);
+            assert!(!non_layered);
+        }
+    }
 }

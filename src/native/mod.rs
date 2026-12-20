@@ -6,7 +6,7 @@ mod ui;
 use applauncher::*;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::HashMap,
     path::PathBuf,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
@@ -16,7 +16,13 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::*, Threading::*},
-    UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::*,
+        Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 pub(super) fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -30,6 +36,9 @@ const CLICK: u32 = WM_APP + 4;
 const MENU: u32 = WM_APP + 5;
 const HOVER: u32 = WM_APP + 7;
 const SELECT: u32 = WM_APP + 8;
+const ADD_APPLICATION: u32 = WM_APP + 9;
+const RESTORE_BADGE_ORDER: u32 = WM_APP + 10;
+const RESTORE_ORDER_TIMER: usize = 74;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
 type Slot = (i32, i32, i32, i32);
 type Batch = (String, Vec<StepReport>);
@@ -53,7 +62,6 @@ struct State {
     pending: Option<(u64, Slot)>,
     host: HWND,
     button: HWND,
-    button_pixels: Option<(i32, i32)>,
     icon16: HICON,
     icon32: HICON,
     path: PathBuf,
@@ -149,6 +157,7 @@ unsafe fn register(class: &str, proc: WNDPROC, ic: HICON, inst: HINSTANCE) -> bo
     let name = w(class);
     let c = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: if class == BUTTON { CS_DBLCLKS } else { 0 },
         lpfnWndProc: proc,
         hInstance: inst,
         hIcon: ic,
@@ -165,6 +174,31 @@ unsafe fn reveal(h: HWND) {
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
 }
+fn config_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Denwir")
+            .join("AppLauncher")
+            .join("config.json"),
+    )
+}
+unsafe fn create_badge() -> HWND {
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
+        w(BUTTON).as_ptr(),
+        w("AppLauncher").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    )
+}
+
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -176,7 +210,10 @@ pub fn run() {
         match mode {
             StartupMode::Invalid => return,
             StartupMode::Diagnose => {
-                match crate::placement::probe() {
+                let placement = config_path()
+                    .and_then(|path| load_config(&path).ok())
+                    .map_or_else(WidgetPlacement::default, |config| config.widget_placement);
+                match crate::placement::probe(placement) {
                     Ok((x, y, w, h)) => println!("placement=available x={x} y={y} w={w} h={h}"),
                     Err(reason) => println!("placement=hidden reason={reason}"),
                 }
@@ -213,15 +250,11 @@ pub fn run() {
             return;
         }
         let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        let Some(path) = config_path() else {
             error(null_mut(), "Не задана папка LOCALAPPDATA.");
             CloseHandle(mutex);
             return;
         };
-        let path = PathBuf::from(base)
-            .join("Denwir")
-            .join("AppLauncher")
-            .join("config.json");
         let (config, load_error) = match load_config(&path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e)),
@@ -256,20 +289,7 @@ pub fn run() {
             CloseHandle(mutex);
             return;
         }
-        let btn = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
-            w(BUTTON).as_ptr(),
-            w("AppLauncher").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            inst,
-            null(),
-        );
+        let btn = create_badge();
         BUTTON_HANDLE.store(btn as isize, Ordering::Release);
         MAIN.store(host as isize, Ordering::Release);
         SHELL_MSG.set(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()));
@@ -304,7 +324,6 @@ pub fn run() {
             pending: None,
             host,
             button: btn,
-            button_pixels: None,
             icon16: small,
             icon32: ic,
             path,
@@ -378,10 +397,23 @@ pub fn run() {
     }
 }
 thread_local! {
-    static TASKBAR_CHILDREN: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    static TASKBAR_CHILDREN: RefCell<HashMap<isize, Option<Rect>>> = RefCell::new(HashMap::new());
+    static PANEL_OVERLAYS: RefCell<HashMap<isize, PanelOverlay>> = RefCell::new(HashMap::new());
+}
+#[derive(Clone, Copy)]
+struct PanelOverlay {
+    bounds: Rect,
+    blocks_placement: bool,
 }
 unsafe extern "system" fn remember_taskbar_child(hwnd: HWND, _: LPARAM) -> windows_sys::core::BOOL {
-    TASKBAR_CHILDREN.with(|children| children.borrow_mut().insert(hwnd as isize));
+    let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
+    if !crate::placement::foreign_taskbar_child(hwnd, shell) {
+        TASKBAR_CHILDREN.with(|children| {
+            children
+                .borrow_mut()
+                .insert(hwnd as isize, crate::placement::window_bounds(hwnd));
+        });
+    }
     1
 }
 unsafe extern "system" fn win_event(
@@ -400,12 +432,19 @@ unsafe extern "system" fn win_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        let covering = crate::placement::foreground_covers_panel(hwnd, shell);
+        let covering = crate::placement::foreground_blocks_taskbar(hwnd, shell);
         let previous = FOREGROUND_COVERS_PANEL.swap(covering, Ordering::AcqRel);
         if !covering && !previous {
+            // Focus can raise Explorer over a separate topmost popup without
+            // changing taskbar layout. Keep the current placement proof.
+            post_restore_badge_order();
             return;
         }
     } else {
+        if event == EVENT_OBJECT_FOCUS && GetAncestor(hwnd, GA_ROOT) == shell {
+            post_restore_badge_order();
+            return;
+        }
         if hwnd.is_null()
             || !matches!(obj, OBJID_WINDOW | OBJID_CLIENT)
             || !matches!(
@@ -420,27 +459,129 @@ unsafe extern "system" fn win_event(
         {
             return;
         }
+        if event == EVENT_OBJECT_REORDER && obj == OBJID_WINDOW && hwnd == GetDesktopWindow() {
+            post_restore_badge_order();
+            return;
+        }
         let tray = TRAY_HWND.load(Ordering::Acquire) as HWND;
         // An owned popup is not a taskbar descendant. GA_ROOT (not GA_ROOTOWNER)
         // deliberately excludes Explorer tooltips and unrelated Explorer windows.
         let root = GetAncestor(hwnd, GA_ROOT);
-        let known_child = TASKBAR_CHILDREN.with(|children| {
+        let taskbar_change = TASKBAR_CHILDREN.with(|children| {
             let mut children = children.borrow_mut();
-            if root == shell && hwnd != shell {
-                children.insert(hwnd as isize);
-                true
+            if root == shell
+                && hwnd != shell
+                && !crate::placement::foreign_taskbar_child(hwnd, shell)
+            {
+                if event == EVENT_OBJECT_DESTROY {
+                    return Some(child_bounds_affect_badge(
+                        children.remove(&(hwnd as isize)).flatten(),
+                        None,
+                    ));
+                }
+                let current = crate::placement::window_bounds(hwnd);
+                let previous = children.insert(hwnd as isize, current).flatten();
+                // A native child clips its content. Changes wholly outside the
+                // badge cannot invalidate the proven hit area.
+                let unchanged = event == EVENT_OBJECT_LOCATIONCHANGE
+                    && obj == OBJID_WINDOW
+                    && current.is_some()
+                    && current == previous;
+                Some(
+                    !unchanged
+                        && (current.is_none() || child_bounds_affect_badge(previous, current)),
+                )
             } else if event == EVENT_OBJECT_DESTROY && root.is_null() {
                 // Out-of-context delivery can happen after the HWND is gone. Still
                 // invalidate if it was a known taskbar child, not for foreign tooltips.
-                children.remove(&(hwnd as isize))
+                children
+                    .remove(&(hwnd as isize))
+                    .map(|previous| child_bounds_affect_badge(previous, None))
             } else {
-                false
+                None
             }
         });
-        if hwnd != shell && hwnd != tray && !known_child {
+        let changed = taskbar_change.unwrap_or_else(|| {
+            hwnd == shell
+                || hwnd == tray
+                || (obj == OBJID_WINDOW && overlay_changed(event, hwnd, shell))
+        });
+        if !changed {
+            if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+                && (root == shell || GetWindow(root, GW_OWNER) == shell)
+            {
+                post_restore_badge_order();
+            }
             return;
         }
     }
+    request_recheck();
+}
+
+unsafe fn child_bounds_affect_badge(before: Option<Rect>, after: Option<Rect>) -> bool {
+    (before.is_none() && after.is_none())
+        || [before, after]
+            .into_iter()
+            .flatten()
+            .any(|b| overlay_touches_badge(b))
+}
+
+unsafe fn post_restore_badge_order() {
+    let host = MAIN.load(Ordering::Acquire) as HWND;
+    if !host.is_null() {
+        PostMessageW(host, RESTORE_BADGE_ORDER, 0, 0);
+    }
+}
+
+unsafe fn overlay_changed(event: u32, hwnd: HWND, shell: HWND) -> bool {
+    PANEL_OVERLAYS.with(|overlays| {
+        let mut overlays = overlays.borrow_mut();
+        let key = hwnd as isize;
+        let old = overlays.remove(&key);
+        let blocked = old.is_some_and(|entry| entry.blocks_placement);
+        let current = if matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY) {
+            None
+        } else {
+            crate::placement::window_bounds(shell)
+                .and_then(|panel| crate::placement::overlay_bounds(hwnd, shell, panel))
+        };
+        // A disappearing window needs a recheck only when it may have changed
+        // the chosen slot. Unrelated tooltips can appear and disappear freely.
+        let Some(bounds) = current else {
+            return blocked;
+        };
+        if let Some(entry) = old.filter(|entry| entry.bounds == bounds) {
+            overlays.insert(key, entry);
+            return false;
+        }
+        let touches_slot = overlay_touches_badge(bounds);
+        overlays.insert(
+            key,
+            PanelOverlay {
+                bounds,
+                blocks_placement: blocked || touches_slot,
+            },
+        );
+        touches_slot
+    })
+}
+
+unsafe fn overlay_touches_badge(bounds: Rect) -> bool {
+    let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
+    let mut r = RECT::default();
+    if IsWindowVisible(button) == 0 || GetWindowRect(button, &mut r) == 0 {
+        return true;
+    }
+    let padding = crate::placement::slot_padding(GetDpiForWindow(button).max(72) as i32);
+    bounds.intersects(Rect {
+        left: r.left - padding,
+        top: r.top,
+        right: r.right + padding,
+        bottom: r.bottom,
+    })
+}
+
+unsafe fn request_recheck() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     let h = MAIN.load(Ordering::Acquire) as HWND;
     if !h.is_null() && !DIRTY_GEOMETRY.swap(true, Ordering::AcqRel) {
@@ -454,8 +595,29 @@ impl State {
             self.shell_hook = null_mut()
         }
         let h = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+        if IsWindow(self.button) == 0 {
+            self.button = create_badge();
+            BUTTON_HANDLE.store(self.button as isize, Ordering::Release);
+        }
         SHELL_HWND.store(h as isize, Ordering::Release);
         TASKBAR_CHILDREN.with(|children| children.borrow_mut().clear());
+        PANEL_OVERLAYS.with(|overlays| {
+            let windows = crate::placement::window_bounds(h)
+                .and_then(|panel| crate::placement::panel_overlays(h, panel))
+                .unwrap_or_default();
+            *overlays.borrow_mut() = windows
+                .into_iter()
+                .map(|(hwnd, bounds)| {
+                    (
+                        hwnd,
+                        PanelOverlay {
+                            bounds,
+                            blocks_placement: true,
+                        },
+                    )
+                })
+                .collect();
+        });
         let tray = if h.is_null() {
             null_mut()
         } else {
@@ -467,24 +629,24 @@ impl State {
         }
         EnumChildWindows(h, Some(remember_taskbar_child), 0);
         FOREGROUND_COVERS_PANEL.store(
-            crate::placement::foreground_covers_panel(GetForegroundWindow(), h),
+            crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), h),
             Ordering::Release,
         );
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, &mut pid);
-        if pid != 0 {
-            self.shell_hook = SetWinEventHook(
-                EVENT_OBJECT_CREATE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                null_mut(),
-                Some(win_event),
-                pid,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-        }
+        self.shell_hook = SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            null_mut(),
+            Some(win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
     }
     unsafe fn open(&mut self) {
+        if ui::add_app::is_open() {
+            ui::add_app::focus();
+            return;
+        }
         if !self.ready {
             self.ready = true;
             self.init_ui();
@@ -505,11 +667,12 @@ impl State {
         self.needs_probe = false;
         let host = self.host as isize;
         let generation = EPOCH.load(Ordering::Acquire);
+        let placement = self.config.widget_placement;
         if std::thread::Builder::new()
             .name("taskbar-proof".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                let slot = crate::placement::probe().ok();
+                let slot = crate::placement::probe(placement).ok();
                 let slot = if started.elapsed() <= std::time::Duration::from_secs(2) {
                     slot
                 } else {
@@ -533,12 +696,13 @@ impl State {
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
             if let Some((x, y, w, h)) = slot {
-                let ready =
-                    self.button_pixels == Some((w, h)) || badge::pixels(self.button, (x, y, w, h));
-                if ready {
-                    self.button_pixels = Some((w, h));
+                let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
+                if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
+                    // This stays a top-level window. Ownership keeps it above
+                    // Explorer while Explorer activates its taskbar.
+                    SetWindowLongPtrW(self.button, GWLP_HWNDPARENT, shell as isize);
                 }
-                if ready
+                if badge::pixels(self.button, (x, y, w, h), false)
                     && SetWindowPos(
                         self.button,
                         HWND_TOPMOST,
@@ -553,6 +717,10 @@ impl State {
                     surface::finish_recheck(self.visible);
                     if self.pending.take() == self.visible {
                         self.primary();
+                    } else if badge_under_cursor(self.button) {
+                        // A recheck can restore the badge under a stationary
+                        // pointer after Windows canceled the old mouse tracking.
+                        PostMessageW(self.button, WM_MOUSEMOVE, 0, 0);
                     }
                 } else {
                     surface::finish_recheck(None);
@@ -567,22 +735,72 @@ impl State {
         }
     }
     unsafe fn clicked(&mut self) {
-        let Some((g, slot)) = self.visible.take() else {
+        let Some((g, slot)) = self.visible else {
             return;
         };
         if DIRTY_GEOMETRY.load(Ordering::Acquire)
             || EPOCH.load(Ordering::Acquire) != g
+            || !badge_under_cursor(self.button)
+        {
+            return;
+        }
+        self.visible = None;
+        self.pending = Some((g, slot));
+        ShowWindow(self.button, SW_HIDE);
+        self.place();
+    }
+    unsafe fn restore_badge_order(&self) {
+        let Some((generation, (x, y, width, height))) = self.visible else {
+            return;
+        };
+        if generation != EPOCH.load(Ordering::Acquire)
+            || DIRTY_GEOMETRY.load(Ordering::Acquire)
             || IsWindowVisible(self.button) == 0
         {
             return;
         }
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt) == 0 || WindowFromPoint(pt) != self.button {
+        let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
+        let hit = WindowFromPoint(POINT {
+            x: x + width / 2,
+            y: y + height / 2,
+        });
+        if hit.is_null()
+            || hit == self.button
+            || IsWindowVisible(shell) == 0
+            || crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), shell)
+        {
             return;
         }
-        self.pending = Some((g, slot));
-        ShowWindow(self.button, SW_HIDE);
-        self.place();
+        if GetAncestor(hit, GA_ROOT) != shell || crate::placement::foreign_taskbar_child(hit, shell)
+        {
+            request_recheck();
+            return;
+        }
+        let pad = crate::placement::slot_padding(GetDpiForWindow(self.button).max(72) as i32);
+        let protected = Rect {
+            left: x - pad,
+            top: y,
+            right: x + width + pad,
+            bottom: y + height,
+        };
+        let Some(panel) = crate::placement::window_bounds(shell) else {
+            return;
+        };
+        if !panel.contains(protected)
+            || crate::placement::panel_overlays(shell, panel)
+                .is_none_or(|windows| windows.iter().any(|(_, b)| b.intersects(protected)))
+        {
+            return;
+        }
+        SetWindowPos(
+            self.button,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
     unsafe fn dispatch(&mut self, p: Profile) {
         if p.apps.is_empty() {
@@ -622,17 +840,25 @@ impl State {
             self.open()
         }
     }
-    unsafe fn show_surface(&mut self, menu: bool) {
-        let Some((generation, _)) = self.visible else {
+    unsafe fn show_surface(&mut self, menu: bool, keyboard: bool) {
+        let Some((generation, (x, y, w, h))) = self.visible else {
             return;
         };
-        let mut pt = POINT::default();
         if generation != EPOCH.load(Ordering::Acquire)
             || DIRTY_GEOMETRY.load(Ordering::Acquire)
             || IsWindowVisible(self.button) == 0
-            || GetCursorPos(&mut pt) == 0
-            || WindowFromPoint(pt) != self.button
         {
+            return;
+        }
+        let hit = if keyboard {
+            WindowFromPoint(POINT {
+                x: x + w / 2,
+                y: y + h / 2,
+            }) == self.button
+        } else {
+            badge_under_cursor(self.button)
+        };
+        if !hit {
             return;
         }
         surface::open(self.button, &self.config, menu);
@@ -644,6 +870,16 @@ impl State {
                 self.show_profiles();
             }
             surface::Action::About => about::show(self.host, self.button, self.config.theme),
+            surface::Action::ContextMenu | surface::Action::PlacementMenu => {
+                if self.visible.is_some() && IsWindowVisible(self.button) != 0 {
+                    surface::open_menu_page(
+                        self.button,
+                        &self.config,
+                        matches!(action, surface::Action::PlacementMenu),
+                    );
+                }
+            }
+            surface::Action::Placement(placement) => self.set_widget_placement(placement),
             surface::Action::Exit => {
                 if self.may_close() {
                     PostQuitMessage(0);
@@ -695,18 +931,29 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         return 0;
     }
     match m {
+        ADD_APPLICATION => {
+            surface::close();
+            ui::add_application(h);
+            0
+        }
+        CLICK | MENU | HOVER | SELECT if ui::add_app::is_open() => {
+            surface::take_action();
+            0
+        }
         ACT => {
             surface::close();
             with(|s| s.open());
             0
         }
         CLICK => {
-            surface::close();
-            with(|s| s.clicked());
+            if wp as u64 == EPOCH.load(Ordering::Acquire) {
+                surface::close();
+                with(|s| s.clicked());
+            }
             0
         }
         MENU | HOVER => {
-            with(|s| s.show_surface(m == MENU));
+            with(|s| s.show_surface(m == MENU, m == MENU && wp != 0));
             0
         }
         SELECT => {
@@ -718,6 +965,17 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         WM_DRAWITEM => ui::draw_item(lp),
         GEOMETRY_READY => {
             with(|s| s.accept_proof());
+            0
+        }
+        RESTORE_BADGE_ORDER => {
+            with(|s| s.restore_badge_order());
+            // Explorer may finish restacking just after the focus notification.
+            SetTimer(h, RESTORE_ORDER_TIMER, 60, None);
+            0
+        }
+        WM_TIMER if wp == RESTORE_ORDER_TIMER => {
+            KillTimer(h, RESTORE_ORDER_TIMER);
+            with(|s| s.restore_badge_order());
             0
         }
         RECHECK | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -748,12 +1006,17 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|s| s.place());
             0
         }
+        WM_MOVE => {
+            ui::add_app::place(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_SIZE => {
             with(|s| {
                 if s.ready {
                     s.layout()
                 }
             });
+            ui::add_app::place(h);
             0
         }
         WM_DPICHANGED => {
@@ -790,10 +1053,16 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_COMMAND => {
-            with(|s| s.command(wp & 0xffff, (wp >> 16) & 0xffff));
+            if !ui::add_app::is_open() {
+                with(|s| s.command(wp & 0xffff, (wp >> 16) & 0xffff));
+            }
             0
         }
         WM_CLOSE => {
+            if ui::add_app::is_open() {
+                ui::add_app::focus();
+                return 0;
+            }
             with(|s| {
                 if s.may_close() {
                     s.reset_draft();
@@ -834,13 +1103,30 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         _ => DefWindowProcW(h, m, wp, lp),
     }
 }
-thread_local! { static ARM:Cell<bool> = const {Cell::new(false)}; }
+const SINGLE_CLICK_TIMER: usize = 1;
+thread_local! {
+    static ARM: Cell<bool> = const { Cell::new(false) };
+    static LEFT_PRESSED: Cell<bool> = const { Cell::new(false) };
+    static SINGLE_CLICK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+unsafe fn cancel_badge_click(h: HWND) {
+    KillTimer(h, SINGLE_CLICK_TIMER);
+    SINGLE_CLICK.set(None);
+    LEFT_PRESSED.set(false);
+}
+unsafe fn badge_under_cursor(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    IsWindowVisible(hwnd) != 0 && GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == hwnd
+}
+
 unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let host = MAIN.load(Ordering::Acquire) as HWND;
     match m {
         WM_MOUSEMOVE => {
             ARM.with(|a| {
-                if !a.replace(true) {
+                if !a.get() && badge_under_cursor(h) {
+                    a.set(true);
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_HOVER | TME_LEAVE,
@@ -849,31 +1135,61 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                     };
                     if TrackMouseEvent(&mut track) == 0 {
                         a.set(false);
+                    } else {
+                        badge::hover(h, true);
                     }
                 }
             });
             0
         }
-        0x02a1 => {
+        WM_MOUSEHOVER => {
             PostMessageW(host, HOVER, 0, 0);
             0
-        } // WM_MOUSEHOVER
-        0x02a3 => {
-            ARM.set(false);
+        }
+        WM_MOUSELEAVE => {
+            if ARM.replace(false) {
+                badge::hover(h, false);
+            }
             0
-        } // WM_MOUSELEAVE
+        }
         WM_SHOWWINDOW if wp == 0 => {
             ARM.set(false);
+            cancel_badge_click(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
+        WM_LBUTTONDOWN => {
+            LEFT_PRESSED.set(true);
+            0
+        }
+        WM_LBUTTONDBLCLK | WM_CANCELMODE | WM_NCDESTROY => {
+            cancel_badge_click(h);
             DefWindowProcW(h, m, wp, lp)
         }
         WM_LBUTTONUP => {
-            PostMessageW(host, CLICK, 0, 0);
+            if LEFT_PRESSED.replace(false)
+                && SetTimer(h, SINGLE_CLICK_TIMER, GetDoubleClickTime(), None) != 0
+            {
+                SINGLE_CLICK.set(Some(EPOCH.load(Ordering::Acquire)));
+            }
+            0
+        }
+        WM_TIMER if wp == SINGLE_CLICK_TIMER => {
+            KillTimer(h, SINGLE_CLICK_TIMER);
+            if let Some(generation) = SINGLE_CLICK.take() {
+                if generation == EPOCH.load(Ordering::Acquire)
+                    && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                    && badge_under_cursor(h)
+                {
+                    PostMessageW(host, CLICK, generation as usize, 0);
+                }
+            }
             0
         }
         // DefWindowProc translates a real WM_RBUTTONUP into WM_CONTEXTMENU.
         // Consume only the latter so a single gesture cannot enqueue two menus.
         WM_CONTEXTMENU => {
-            PostMessageW(host, MENU, 0, 0);
+            cancel_badge_click(h);
+            PostMessageW(host, MENU, usize::from(lp == -1), 0);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
