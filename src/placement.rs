@@ -205,6 +205,7 @@ pub(crate) unsafe fn foreground_blocks_taskbar(hwnd: HWND, shell: HWND) -> bool 
     winrect(hwnd).is_none_or(|bounds| !bounds.valid() || bounds.contains(r(info.rcMonitor)))
 }
 type Slot = (i32, i32, i32, i32);
+pub(crate) const FOREGROUND_TRANSITION: &str = "foreground-transition";
 pub(crate) fn slot_padding(dpi: i32) -> i32 {
     (6 * dpi + 48) / 96
 }
@@ -299,6 +300,31 @@ unsafe fn native_slot(
     Err(reason)
 }
 
+unsafe fn taskbar_monitor(shell: HWND) -> Option<MONITORINFO> {
+    let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONULL);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info)
+}
+
+fn reserves_bottom_strip(panel: Rect, monitor: &MONITORINFO) -> bool {
+    let screen = r(monitor.rcMonitor);
+    let work = r(monitor.rcWork);
+    monitor.dwFlags & MONITORINFOF_PRIMARY != 0
+        && panel.valid()
+        && work.valid()
+        && work.left == screen.left
+        && work.right == screen.right
+        && work.top == screen.top
+        && panel
+            == (Rect {
+                top: work.bottom,
+                ..screen
+            })
+}
+
 unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<Rect> {
     let shell = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     let explorer_pid = pid(shell);
@@ -310,37 +336,32 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
         return None;
     }
     let panel = winrect(shell)?;
-    let mut ab: APPBARDATA = std::mem::zeroed();
-    ab.cbSize = size_of::<APPBARDATA>() as u32;
-    ab.hWnd = shell;
+    let mut ab = APPBARDATA {
+        hWnd: shell,
+        cbSize: size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
     *reason = "appbar-auto-hide";
     if SHAppBarMessage(ABM_GETSTATE, &mut ab) & ABS_AUTOHIDE as usize != 0 {
         return None;
     }
-    *reason = "appbar-position-unavailable";
-    if SHAppBarMessage(ABM_GETTASKBARPOS, &mut ab) == 0 {
-        return None;
-    }
-    *reason = "appbar-other-edge";
-    if ab.uEdge != ABE_BOTTOM {
-        return None;
-    }
-    *reason = "appbar-geometry-mismatch";
-    if r(ab.rc) != panel {
-        return None;
-    }
-    *reason = "monitor";
-    let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONULL);
-    if monitor.is_null() {
-        return None;
-    }
-    let mut mi = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
+    let mut position = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
         ..Default::default()
     };
-    if GetMonitorInfoW(monitor, &mut mi) == 0 {
-        return None;
+    let position_unavailable = SHAppBarMessage(ABM_GETTASKBARPOS, &mut position) == 0;
+    if !position_unavailable {
+        *reason = "appbar-other-edge";
+        if position.uEdge != ABE_BOTTOM {
+            return None;
+        }
+        *reason = "appbar-geometry-mismatch";
+        if r(position.rc) != panel {
+            return None;
+        }
     }
+    *reason = "monitor";
+    let mi = taskbar_monitor(shell)?;
     let screen = r(mi.rcMonitor);
     if mi.dwFlags & MONITORINFOF_PRIMARY == 0
         || panel.left != screen.left
@@ -350,8 +371,19 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     {
         return None;
     }
+    // Explorer can expose its HWND and reserved work area when the AppBar
+    // query fails. Auto-hide leaves the work area extending to the bottom.
+    *reason = "appbar-position-unverified";
+    if position_unavailable && !reserves_bottom_strip(panel, &mi) {
+        return None;
+    }
+    let foreground = GetForegroundWindow();
+    *reason = FOREGROUND_TRANSITION;
+    if foreground.is_null() {
+        return None;
+    }
     *reason = "foreground";
-    if foreground_blocks_taskbar(GetForegroundWindow(), shell) {
+    if foreground_blocks_taskbar(foreground, shell) {
         return None;
     }
     *reason = "tray";
@@ -663,10 +695,17 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
             return None;
         }
     }
+    let foreground = GetForegroundWindow();
+    *reason = FOREGROUND_TRANSITION;
+    if foreground.is_null() {
+        return None;
+    }
     *reason = "changed";
-    if foreground_blocks_taskbar(GetForegroundWindow(), shell)
+    if foreground_blocks_taskbar(foreground, shell)
+        || IsWindowVisible(shell) == 0
         || winrect(shell)? != panel
         || winrect(tray_hwnd)? != tray
+        || (position_unavailable && !reserves_bottom_strip(panel, &taskbar_monitor(shell)?))
         || panel_overlays(shell, panel)?
             .iter()
             .any(|(_, b)| b.intersects(padded))
@@ -679,6 +718,44 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_appbar_position_requires_the_entire_reserved_strip() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 3440,
+            bottom: 1440,
+        };
+        let mut monitor = MONITORINFO {
+            rcMonitor: screen,
+            rcWork: RECT {
+                bottom: 1392,
+                ..screen
+            },
+            dwFlags: MONITORINFOF_PRIMARY,
+            ..Default::default()
+        };
+        let panel = Rect {
+            top: 1392,
+            ..r(screen)
+        };
+        assert!(reserves_bottom_strip(panel, &monitor));
+        assert!(!reserves_bottom_strip(
+            Rect {
+                right: 3439,
+                ..panel
+            },
+            &monitor
+        ));
+        monitor.dwFlags = 0;
+        assert!(!reserves_bottom_strip(panel, &monitor));
+        monitor.dwFlags = MONITORINFOF_PRIMARY;
+        monitor.rcWork.left = 20;
+        assert!(!reserves_bottom_strip(panel, &monitor));
+        monitor.rcWork = screen;
+        assert!(!reserves_bottom_strip(panel, &monitor));
+    }
 
     #[test]
     fn only_click_through_or_fully_transparent_layers_are_ignored() {
