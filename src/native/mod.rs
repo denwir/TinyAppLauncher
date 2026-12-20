@@ -39,11 +39,14 @@ const SELECT: u32 = WM_APP + 8;
 const ADD_APPLICATION: u32 = WM_APP + 9;
 const RESTORE_BADGE_ORDER: u32 = WM_APP + 10;
 const RESTORE_ORDER_TIMER: usize = 74;
+const PLACEMENT_TIMER: usize = 73;
+const FOREGROUND_RETRIES: u8 = 3;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
 type Slot = (i32, i32, i32, i32);
+type PlacementProof = Result<Slot, &'static str>;
 type Batch = (String, Vec<StepReport>);
 static REPORT: std::sync::Mutex<Option<(RunGuard<'static>, Batch)>> = std::sync::Mutex::new(None);
-static PROOF: std::sync::Mutex<Option<(u64, Option<Slot>)>> = std::sync::Mutex::new(None);
+static PROOF: std::sync::Mutex<Option<(u64, PlacementProof)>> = std::sync::Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const GEOMETRY_READY: u32 = WM_APP + 6;
 static BUTTON_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -58,6 +61,7 @@ struct State {
     ready: bool,
     probing: bool,
     needs_probe: bool,
+    foreground_retries: u8,
     visible: Option<(u64, Slot)>,
     pending: Option<(u64, Slot)>,
     host: HWND,
@@ -320,6 +324,7 @@ pub fn run() {
             ready: false,
             probing: false,
             needs_probe: false,
+            foreground_retries: FOREGROUND_RETRIES,
             visible: None,
             pending: None,
             host,
@@ -672,11 +677,11 @@ impl State {
             .name("taskbar-proof".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                let slot = crate::placement::probe(placement).ok();
+                let slot = crate::placement::probe(placement);
                 let slot = if started.elapsed() <= std::time::Duration::from_secs(2) {
                     slot
                 } else {
-                    None
+                    Err("timeout")
                 };
                 if let Ok(mut p) = PROOF.lock() {
                     *p = Some((generation, slot));
@@ -695,7 +700,7 @@ impl State {
         };
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
-            if let Some((x, y, w, h)) = slot {
+            if let Ok((x, y, w, h)) = slot {
                 let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
                 if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
                     // This stays a top-level window. Ownership keeps it above
@@ -728,6 +733,15 @@ impl State {
             } else {
                 self.pending = None;
                 surface::finish_recheck(None);
+                // Focus may briefly be unset when the popup releases it.
+                // Retry a bounded number of times without exposing an unproven slot.
+                if matches!(slot, Err(crate::placement::FOREGROUND_TRANSITION))
+                    && self.foreground_retries > 0
+                    && !self.needs_probe
+                {
+                    self.foreground_retries -= 1;
+                    SetTimer(self.host, PLACEMENT_TIMER, 125, None);
+                }
             }
         }
         if self.needs_probe {
@@ -861,9 +875,9 @@ impl State {
         if !hit {
             return;
         }
-        surface::open(self.button, &self.config, menu);
+        surface::open(self.button, &self.config, menu, keyboard);
     }
-    unsafe fn selected(&mut self, action: surface::Action) {
+    unsafe fn selected(&mut self, action: surface::Action, keyboard: bool) {
         match action {
             surface::Action::Profiles => {
                 self.open();
@@ -876,6 +890,7 @@ impl State {
                         self.button,
                         &self.config,
                         matches!(action, surface::Action::PlacementMenu),
+                        keyboard,
                     );
                 }
             }
@@ -900,7 +915,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         match m {
             WM_SETTINGCHANGE => Some(1),
             WM_DISPLAYCHANGE | RECHECK => Some(2),
-            WM_TIMER if wp == 73 => Some(2),
+            WM_TIMER if wp == PLACEMENT_TIMER => Some(2),
             ACT => Some(3),
             DONE => Some(4),
             GEOMETRY_READY => Some(5),
@@ -917,7 +932,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                     ShowWindow(b, SW_HIDE);
                 }
                 if m == WM_TIMER {
-                    KillTimer(h, 73);
+                    KillTimer(h, PLACEMENT_TIMER);
                 }
             }
             DEFER.set(DEFER.get() | (1 << i));
@@ -957,8 +972,8 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         SELECT => {
-            if let Some(action) = surface::take_action() {
-                with(|s| s.selected(action))
+            if let Some((action, keyboard)) = surface::take_action() {
+                with(|s| s.selected(action, keyboard))
             }
             0
         }
@@ -989,9 +1004,10 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|s| {
                 s.visible = None;
                 s.pending = None;
+                s.foreground_retries = FOREGROUND_RETRIES;
                 ShowWindow(s.button, SW_HIDE);
-                KillTimer(h, 73);
-                if SetTimer(h, 73, 125, None) == 0 {
+                KillTimer(h, PLACEMENT_TIMER);
+                if SetTimer(h, PLACEMENT_TIMER, 125, None) == 0 {
                     surface::close();
                     s.set_status("Кнопка скрыта: Windows не подтвердила свободное место.");
                 }
@@ -1001,8 +1017,8 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             });
             0
         }
-        WM_TIMER if wp == 73 => {
-            KillTimer(h, 73);
+        WM_TIMER if wp == PLACEMENT_TIMER => {
+            KillTimer(h, PLACEMENT_TIMER);
             with(|s| s.place());
             0
         }

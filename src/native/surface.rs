@@ -3,6 +3,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Profiles,
@@ -20,13 +21,26 @@ struct Row {
     marker: Option<&'static str>,
     action: Action,
 }
+impl Row {
+    fn accessible_name(&self) -> String {
+        self.marker.map_or_else(
+            || self.name.clone(),
+            |marker| format!("{} · {marker}", self.name),
+        )
+    }
+}
+struct Submenu {
+    hwnd: HWND,
+    trigger: HWND,
+    rows: [Row; 4],
+}
 struct Fly {
     hwnd: HWND,
     badge: HWND,
     rows: Vec<Row>,
     start: usize,
     capacity: usize,
-    menu: bool,
+    page: Page,
     gen: u64,
     anchor: Slot,
     recheck_deadline: Option<Instant>,
@@ -36,20 +50,37 @@ struct Fly {
     colors: Colors,
     symbols: HFONT,
     children: Vec<HWND>,
+    separator: Option<i32>,
     outside: u8,
     hot: HWND,
     down: bool,
     hold: bool,
+    keyboard: bool,
     was_active: bool,
+    previous_foreground: HWND,
     inactive_ticks: u8,
+    placement: WidgetPlacement,
+    submenu: Option<Submenu>,
+}
+impl Fly {
+    unsafe fn contains_window(&self, hwnd: HWND) -> bool {
+        hwnd == self.hwnd
+            || IsChild(self.hwnd, hwnd) != 0
+            || self
+                .submenu
+                .as_ref()
+                .is_some_and(|submenu| hwnd == submenu.hwnd || IsChild(submenu.hwnd, hwnd) != 0)
+    }
 }
 thread_local! {
     static FLY: RefCell<Option<Fly>> = const {RefCell::new(None)};
-    static NEXT: Cell<Option<(Action, u64)>> = const {Cell::new(None)};
+    static NEXT: Cell<Option<(Action, u64, bool)>> = const {Cell::new(None)};
 }
 const FIRST: usize = 100;
 const PREV: usize = 1;
 const MORE: usize = 2;
+const SUBMENU_FIRST: usize = 200;
+const SUBMENU_HOVER_TIMER: usize = 41;
 fn px(n: i32, dpi: i32) -> i32 {
     (n * dpi + 48) / 96
 }
@@ -80,7 +111,7 @@ struct Colors {
     border: u32,
     muted: u32,
 }
-unsafe fn colors(theme: Theme) -> Colors {
+unsafe fn colors(theme: Theme, menu: bool) -> Colors {
     if contrast() {
         return Colors {
             bg: GetSysColor(COLOR_WINDOW),
@@ -111,7 +142,7 @@ unsafe fn colors(theme: Theme) -> Colors {
                 && value == 0
         }
     };
-    if dark {
+    let mut palette = if dark {
         Colors {
             bg: rgb(26, 37, 54),
             active: rgb(41, 66, 74),
@@ -131,7 +162,26 @@ unsafe fn colors(theme: Theme) -> Colors {
             border: rgb(203, 214, 229),
             muted: rgb(67, 86, 114),
         }
+    };
+    if menu {
+        (palette.bg, palette.active, palette.text, palette.border) = if dark {
+            (
+                rgb(44, 44, 44),
+                rgb(61, 61, 61),
+                rgb(255, 255, 255),
+                rgb(74, 74, 74),
+            )
+        } else {
+            (
+                rgb(249, 249, 249),
+                rgb(234, 234, 234),
+                rgb(26, 26, 26),
+                rgb(226, 226, 226),
+            )
+        };
+        palette.selected = palette.text;
     }
+    palette
 }
 unsafe fn rounded(dc: HDC, r: RECT, diameter: i32, color: u32, stroke: Option<u32>) {
     let b = CreateSolidBrush(color);
@@ -201,6 +251,19 @@ enum Page {
     Context,
     Placement,
 }
+impl Page {
+    fn is_menu(self) -> bool {
+        self != Self::Profiles
+    }
+
+    fn separator_before(self) -> usize {
+        match self {
+            Self::Context => 3,
+            Self::Placement => 1,
+            Self::Profiles => usize::MAX,
+        }
+    }
+}
 
 fn make_rows(c: &Config, page: Page) -> Vec<Row> {
     let r = |s: &str, i, a| Row {
@@ -209,28 +272,20 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
         action: a,
         marker: match a {
             Action::Profile(id) if Some(id) == c.primary => Some("Основной"),
-            Action::Placement(p) if p == c.widget_placement => Some("Выбрано"),
             _ => None,
         },
     };
     if page == Page::Context {
         return vec![
             r("Профили", "\u{E8FD}", Action::Profiles),
-            r("Положение виджета", "\u{E76C}", Action::PlacementMenu),
+            r("Положение виджета", "\u{E740}", Action::PlacementMenu),
             r("О программе", "\u{E946}", Action::About),
             r("Выход", "\u{E8BB}", Action::Exit),
         ];
     }
     if page == Page::Placement {
         return std::iter::once(r("Назад", "\u{E72B}", Action::ContextMenu))
-            .chain(ui::PLACEMENTS.map(|(placement, name)| {
-                let icon = if placement == c.widget_placement {
-                    "\u{E73E}"
-                } else {
-                    ""
-                };
-                r(name, icon, Action::Placement(placement))
-            }))
+            .chain(placement_rows(c.widget_placement))
             .collect();
     }
     if c.profiles.is_empty() {
@@ -251,28 +306,52 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
         })
         .collect()
 }
+fn placement_rows(selected: WidgetPlacement) -> [Row; 4] {
+    ui::PLACEMENTS.map(|(placement, name)| Row {
+        name: name.into(),
+        icon: "",
+        marker: (placement == selected).then_some("Выбрано"),
+        action: Action::Placement(placement),
+    })
+}
+
 pub(super) unsafe fn close() {
+    dismiss(false);
+}
+
+unsafe fn dismiss(restore_focus: bool) {
     let old = FLY.with(|v| v.borrow_mut().take());
     if let Some(f) = old {
+        if restore_focus
+            && f.contains_window(GetForegroundWindow())
+            && !f.previous_foreground.is_null()
+            && IsWindowVisible(f.previous_foreground) != 0
+        {
+            SetForegroundWindow(f.previous_foreground);
+        }
         KillTimer(f.hwnd, 1);
+        if let Some(submenu) = f.submenu {
+            DestroyWindow(submenu.hwnd);
+        }
         DestroyWindow(f.hwnd);
         DeleteObject(f.font);
         DeleteObject(f.header_font);
         DeleteObject(f.symbols);
     }
 }
-pub(super) fn take_action() -> Option<Action> {
-    let (action, generation) = NEXT.take()?;
+pub(super) fn take_action() -> Option<(Action, bool)> {
+    let (action, generation, keyboard) = NEXT.take()?;
     (EPOCH.load(Ordering::Acquire) == generation && !DIRTY_GEOMETRY.load(Ordering::Acquire))
-        .then_some(action)
+        .then_some((action, keyboard))
 }
 
 /// Keep only the context menu above the bar while checking the anchor again.
 /// The badge is hidden by the host and all menu actions are blocked meanwhile.
 pub(super) unsafe fn begin_recheck() {
+    close_submenu();
     let keep = FLY.with(|v| {
         let mut state = v.borrow_mut();
-        let Some(f) = state.as_mut().filter(|f| f.menu) else {
+        let Some(f) = state.as_mut().filter(|f| f.page.is_menu()) else {
             return false;
         };
         let now = Instant::now();
@@ -312,7 +391,205 @@ pub(super) unsafe fn finish_recheck(proof: Option<(u64, Slot)>) {
         close();
     }
 }
-unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT) -> HWND {
+unsafe fn menu_input(hot: HWND, keyboard: bool) {
+    let focus = GetFocus();
+    FLY.with(|v| {
+        if let Some(f) = v.borrow_mut().as_mut().filter(|f| f.page.is_menu()) {
+            if f.hot != hot || f.keyboard != keyboard {
+                for b in [f.hot, hot, focus] {
+                    if !b.is_null() && f.contains_window(b) {
+                        InvalidateRect(b, null(), 0);
+                    }
+                }
+                f.hot = hot;
+                f.keyboard = keyboard;
+            }
+        }
+    });
+}
+
+unsafe fn close_submenu() {
+    let old = FLY.with(|v| {
+        let mut state = v.borrow_mut();
+        let f = state.as_mut()?;
+        let submenu = f.submenu.take()?;
+        if IsChild(submenu.hwnd, f.hot) != 0 {
+            f.hot = null_mut();
+        }
+        Some(submenu)
+    });
+    if let Some(submenu) = old {
+        DestroyWindow(submenu.hwnd);
+        InvalidateRect(submenu.trigger, null(), 0);
+    }
+}
+
+unsafe fn open_submenu(trigger: HWND) {
+    let Some((parent, dpi, font, placement)) = FLY.with(|v| {
+        let state = v.borrow();
+        let f = state.as_ref()?;
+        (f.page == Page::Context
+            && f.hot == trigger
+            && f.submenu.is_none()
+            && f.gen == EPOCH.load(Ordering::Acquire)
+            && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+            && f.recheck_deadline.is_none()
+            && row_for_id(f, GetDlgCtrlID(trigger) as usize)
+                .is_some_and(|r| matches!(r.action, Action::PlacementMenu)))
+        .then_some((f.hwnd, f.dpi, f.font, f.placement))
+    }) else {
+        return;
+    };
+    let mut cursor = POINT::default();
+    let (mut menu, mut row) = (RECT::default(), RECT::default());
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetCursorPos(&mut cursor) == 0
+        || WindowFromPoint(cursor) != trigger
+        || GetWindowRect(parent, &mut menu) == 0
+        || GetWindowRect(trigger, &mut row) == 0
+        || GetMonitorInfoW(
+            MonitorFromWindow(parent, MONITOR_DEFAULTTONULL),
+            &mut monitor,
+        ) == 0
+    {
+        return;
+    }
+    let rows = placement_rows(placement);
+    let width = px(182, dpi);
+    let inset = px(6, dpi);
+    let row_height = px(28, dpi);
+    let gap = px(2, dpi);
+    let height = 2 * inset + row_height * rows.len() as i32;
+    let work = monitor.rcWork;
+    let x = if menu.right + gap + width <= work.right {
+        menu.right + gap
+    } else if menu.left - gap - width >= work.left {
+        menu.left - gap - width
+    } else {
+        return;
+    };
+    if height > work.bottom - work.top {
+        return;
+    }
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        w(SURFACE).as_ptr(),
+        w("Положение виджета").as_ptr(),
+        WS_POPUP | WS_CLIPCHILDREN,
+        x,
+        (row.top - inset).clamp(work.top, work.bottom - height),
+        width,
+        height,
+        parent,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if h.is_null() {
+        return;
+    }
+    let corner = px(16, dpi);
+    let region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
+    if !region.is_null() && SetWindowRgn(h, region, 0) == 0 {
+        DeleteObject(region);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let top = inset + i as i32 * row_height;
+        if add_button(
+            h,
+            SUBMENU_FIRST + i,
+            &row.accessible_name(),
+            RECT {
+                left: inset,
+                top,
+                right: width - inset,
+                bottom: top + row_height,
+            },
+            font,
+            true,
+        )
+        .is_null()
+        {
+            DestroyWindow(h);
+            return;
+        }
+    }
+    FLY.with(|v| {
+        if let Some(f) = v.borrow_mut().as_mut() {
+            f.submenu = Some(Submenu {
+                hwnd: h,
+                trigger,
+                rows,
+            });
+        }
+    });
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    InvalidateRect(trigger, null(), 0);
+}
+
+unsafe extern "system" fn menu_button_proc(
+    h: HWND,
+    m: u32,
+    wp: usize,
+    lp: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    match m {
+        WM_MOUSEMOVE => {
+            let entered = FLY.with(|v| v.borrow().as_ref().is_some_and(|f| f.hot != h));
+            if entered {
+                if FLY.with(|v| {
+                    v.borrow().as_ref().is_some_and(|f| {
+                        f.submenu.as_ref().is_some_and(|s| s.trigger != h)
+                            && IsChild(f.hwnd, h) != 0
+                    })
+                }) {
+                    close_submenu();
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                menu_input(h, false);
+                if FLY.with(|v| {
+                    v.borrow().as_ref().is_some_and(|f| {
+                        f.page == Page::Context
+                            && row_for_id(f, GetDlgCtrlID(h) as usize)
+                                .is_some_and(|r| matches!(r.action, Action::PlacementMenu))
+                    })
+                }) {
+                    SetTimer(h, SUBMENU_HOVER_TIMER, 200, None);
+                }
+            }
+        }
+        WM_TIMER if wp == SUBMENU_HOVER_TIMER => {
+            KillTimer(h, SUBMENU_HOVER_TIMER);
+            open_submenu(h);
+            return 0;
+        }
+        WM_LBUTTONDOWN => menu_input(h, false),
+        WM_MOUSELEAVE => {
+            KillTimer(h, SUBMENU_HOVER_TIMER);
+            if FLY.with(|v| v.borrow().as_ref().is_some_and(|f| f.hot == h)) {
+                menu_input(null_mut(), false);
+            }
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(h, Some(menu_button_proc), id);
+        }
+        _ => (),
+    }
+    DefSubclassProc(h, m, wp, lp)
+}
+
+unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT, menu: bool) -> HWND {
     let b = CreateWindowExW(
         0,
         w("BUTTON").as_ptr(),
@@ -328,6 +605,10 @@ unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT) -> HW
         null(),
     );
     if !b.is_null() {
+        if menu && SetWindowSubclass(b, Some(menu_button_proc), 1, 0) == 0 {
+            DestroyWindow(b);
+            return null_mut();
+        }
         SendMessageW(b, WM_SETFONT, font as usize, 0);
     }
     b
@@ -348,22 +629,25 @@ unsafe fn children() {
         let u = |n| px(n, f.dpi);
         let mut client = RECT::default();
         GetClientRect(f.hwnd, &mut client);
-        let mut top = u(if f.menu { 9 } else { 34 });
+        let menu = f.page.is_menu();
+        let inset = u(if menu { 6 } else { 9 });
+        let row_height = u(if menu { 28 } else { 35 });
+        let mut top = if menu { inset } else { u(34) };
         let mut out = vec![];
         for (i, row) in f.rows.iter().skip(f.start).take(f.capacity).enumerate() {
+            if i == f.page.separator_before() {
+                if let Some(line) = f.separator {
+                    top = line + u(4);
+                }
+            }
             let rect = RECT {
-                left: u(9),
-                right: client.right - u(9),
+                left: inset,
+                right: client.right - inset,
                 top,
-                bottom: top + u(35),
+                bottom: top + row_height,
             };
-            let accessible_name = if let Some(marker) = row.marker {
-                format!("{} · {marker}", row.name)
-            } else {
-                row.name.clone()
-            };
-            out.push((FIRST + i, accessible_name, rect));
-            top += u(35);
+            out.push((FIRST + i, row.accessible_name(), rect));
+            top += row_height;
         }
         if f.capacity < f.rows.len() {
             let middle = client.right / 2;
@@ -372,7 +656,7 @@ unsafe fn children() {
                     PREV,
                     "Назад".into(),
                     RECT {
-                        left: u(9),
+                        left: inset,
                         right: middle - u(2),
                         top,
                         bottom: top + u(32),
@@ -385,21 +669,21 @@ unsafe fn children() {
                     "Далее".into(),
                     RECT {
                         left: middle + u(2),
-                        right: client.right - u(9),
+                        right: client.right - inset,
                         top,
                         bottom: top + u(32),
                     },
                 ));
             }
         }
-        Some((f.hwnd, f.font, out))
+        Some((f.hwnd, f.font, menu, out))
     });
-    let Some((h, font, specs)) = specs else {
+    let Some((h, font, menu, specs)) = specs else {
         return;
     };
     let bs: Vec<_> = specs
         .into_iter()
-        .map(|(id, name, r)| add_button(h, id, &name, r, font))
+        .map(|(id, name, r)| add_button(h, id, &name, r, font, menu))
         .collect();
     if bs.iter().any(|b| b.is_null()) {
         close();
@@ -411,16 +695,25 @@ unsafe fn children() {
         }
     });
 }
-pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool) {
+pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool, keyboard: bool) {
     // A context request replaces the hover picker, never the other way round.
     // Repeated/separately synthesized context requests must not toggle the menu.
-    if FLY.with(|v| v.borrow().as_ref().is_some_and(|f| f.menu || !menu)) {
+    if FLY.with(|v| {
+        v.borrow()
+            .as_ref()
+            .is_some_and(|f| f.page.is_menu() || !menu)
+    }) {
         return;
     }
-    show(badge, c, if menu { Page::Context } else { Page::Profiles });
+    show(
+        badge,
+        c,
+        if menu { Page::Context } else { Page::Profiles },
+        keyboard,
+    );
 }
 
-pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, placement: bool) {
+pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, placement: bool, keyboard: bool) {
     show(
         badge,
         c,
@@ -429,12 +722,13 @@ pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, placement: bool) {
         } else {
             Page::Context
         },
+        keyboard,
     );
 }
 
-unsafe fn show(badge: HWND, c: &Config, page: Page) {
+unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     close();
-    let menu = page != Page::Profiles;
+    let menu = page.is_menu();
     let mut anchor = RECT::default();
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -452,16 +746,33 @@ unsafe fn show(badge: HWND, c: &Config, page: Page) {
     let u = |n| px(n, dpi);
     let rows = make_rows(c, page);
     let room = (anchor.top - mi.rcWork.top - u(12)).min(mi.rcWork.bottom - mi.rcWork.top);
-    let width = u(if page == Page::Context { 220 } else { 296 });
-    let head = u(if menu { 9 } else { 34 });
-    let capacity = ((room - head - u(50)) / u(35)).clamp(1, 10) as usize;
+    let width = u(if menu { 204 } else { 296 });
+    let inset = u(if menu { 6 } else { 9 });
+    let head = if menu { inset } else { u(34) };
+    let row_height = u(if menu { 28 } else { 35 });
+    let capacity = if menu && head + row_height * rows.len() as i32 + inset + u(4) * 2 <= room {
+        rows.len()
+    } else {
+        ((room - head - u(50)) / row_height).clamp(1, 10) as usize
+    };
+    let separator = (menu && rows.len() <= capacity)
+        .then(|| head + row_height * page.separator_before() as i32 + u(4));
     let height = head
-        + u(35) * rows.len().min(capacity) as i32
-        + u(9)
+        + row_height * rows.len().min(capacity) as i32
+        + inset
+        + if separator.is_some() { u(4) * 2 } else { 0 }
         + if rows.len() > capacity { u(32) } else { 0 };
     if height > room || width > mi.rcWork.right - mi.rcWork.left {
         return;
     }
+    let initial = if keyboard && page == Page::Placement {
+        rows.iter()
+            .take(capacity)
+            .position(|r| r.marker.is_some())
+            .map_or(FIRST, |i| FIRST + i)
+    } else {
+        FIRST
+    };
     let x =
         ((anchor.left + anchor.right - width) / 2).clamp(mi.rcWork.left, mi.rcWork.right - width);
     let y = (anchor.top.min(mi.rcWork.bottom) - u(5) - height).max(mi.rcWork.top);
@@ -487,13 +798,22 @@ unsafe fn show(badge: HWND, c: &Config, page: Page) {
     if h.is_null() {
         return;
     }
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, u(24), u(24));
+    let corner = u(if menu { 16 } else { 24 });
+    let region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
     if !region.is_null() && SetWindowRgn(h, region, 0) == 0 {
         DeleteObject(region);
     }
-    let fg = font("Segoe UI", 14, FW_NORMAL as i32, dpi);
+    let fg = if menu {
+        font("Segoe UI Variable Text", 12, FW_NORMAL as i32, dpi)
+    } else {
+        font("Segoe UI", 14, FW_NORMAL as i32, dpi)
+    };
     let header = font("Segoe UI", 11, FW_BOLD as i32, dpi);
-    let symbols = font("Segoe MDL2 Assets", 16, FW_NORMAL as i32, dpi);
+    let symbols = if menu {
+        font("Segoe Fluent Icons", 14, FW_NORMAL as i32, dpi)
+    } else {
+        font("Segoe MDL2 Assets", 16, FW_NORMAL as i32, dpi)
+    };
     FLY.with(|v| {
         *v.borrow_mut() = Some(Fly {
             hwnd: h,
@@ -501,7 +821,7 @@ unsafe fn show(badge: HWND, c: &Config, page: Page) {
             rows,
             start: 0,
             capacity,
-            menu,
+            page,
             gen: EPOCH.load(Ordering::Acquire),
             anchor: (
                 anchor.left,
@@ -513,15 +833,20 @@ unsafe fn show(badge: HWND, c: &Config, page: Page) {
             dpi,
             font: fg,
             header_font: header,
-            colors: colors(c.theme),
+            colors: colors(c.theme, menu),
             symbols,
             children: vec![],
+            separator,
             outside: 0,
             hot: null_mut(),
-            down: false,
+            down: (GetAsyncKeyState(VK_LBUTTON as i32) | GetAsyncKeyState(VK_RBUTTON as i32)) < 0,
             hold: false,
+            keyboard,
             was_active: false,
+            previous_foreground: GetForegroundWindow(),
             inactive_ticks: 0,
+            placement: c.widget_placement,
+            submenu: None,
         })
     });
     children();
@@ -530,11 +855,17 @@ unsafe fn show(badge: HWND, c: &Config, page: Page) {
     }
     ShowWindow(h, SW_SHOWNOACTIVATE);
     if menu && SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
-        let b = GetDlgItem(h, FIRST as i32);
+        FLY.with(|v| {
+            if let Some(f) = v.borrow_mut().as_mut() {
+                f.was_active = true;
+            }
+        });
+        let b = GetDlgItem(h, initial as i32);
         if !b.is_null() {
             SetFocus(b);
         }
     }
+    UpdateWindow(h);
     // This timer exists ONLY while a flyout is visible. It bridges the gap between
     // sibling HWNDs, handles pointer escape over unrelated windows, and never opens anything.
     if SetTimer(h, 1, 100, None) == 0 {
@@ -561,21 +892,27 @@ unsafe fn fire(id: usize) {
             }
             return Some(None);
         }
-        f.rows
-            .get(f.start.checked_add(id.checked_sub(FIRST)?)?)
-            .map(|r| Some(r.action))
+        row_for_id(f, id).map(|r| Some((r.action, f.keyboard)))
     });
     match act {
         Some(None) => children(),
-        Some(Some(action)) => {
-            close();
-            NEXT.set(Some((action, current)));
+        Some(Some((action, keyboard))) => {
+            dismiss(matches!(action, Action::Placement(_)));
+            NEXT.set(Some((action, current, keyboard)));
             PostMessageW(MAIN.load(Ordering::Acquire) as HWND, SELECT, 0, 0);
         }
         None => (),
     }
 }
+fn row_for_id(f: &Fly, id: usize) -> Option<&Row> {
+    if let Some(i) = id.checked_sub(SUBMENU_FIRST) {
+        return f.submenu.as_ref()?.rows.get(i);
+    }
+    f.rows.get(f.start.checked_add(id.checked_sub(FIRST)?)?)
+}
+
 unsafe fn timer() {
+    let mut dismiss_submenu = false;
     let quit = FLY.with(|v| {
         let mut guard = v.borrow_mut();
         let Some(f) = guard.as_mut() else {
@@ -587,18 +924,20 @@ unsafe fn timer() {
         }
         let hit = WindowFromPoint(pt);
         let in_fly = hit == f.hwnd || IsChild(f.hwnd, hit) != 0;
-        let hot = if f.children.contains(&hit) {
-            hit
-        } else {
-            null_mut()
-        };
-        if hot != f.hot {
-            for b in [f.hot, hot] {
-                if !b.is_null() && IsWindow(b) != 0 {
-                    InvalidateRect(b, null(), 0);
+        if !f.page.is_menu() {
+            let hot = if f.children.contains(&hit) {
+                hit
+            } else {
+                null_mut()
+            };
+            if hot != f.hot {
+                for b in [f.hot, hot] {
+                    if !b.is_null() && IsWindow(b) != 0 {
+                        InvalidateRect(b, null(), 0);
+                    }
                 }
+                f.hot = hot;
             }
-            f.hot = hot;
         }
         let (mut a, mut b) = (RECT::default(), RECT::default());
         let bridge = GetWindowRect(f.badge, &mut a) != 0
@@ -607,7 +946,19 @@ unsafe fn timer() {
             && pt.x < a.right.min(b.right)
             && pt.y >= b.bottom
             && pt.y < a.top;
-        let inside = in_fly || hit == f.badge || bridge;
+        let mut in_submenu = false;
+        if let Some(submenu) = &f.submenu {
+            in_submenu = hit == submenu.hwnd || IsChild(submenu.hwnd, hit) != 0;
+            let (mut trigger, mut popup) = (RECT::default(), RECT::default());
+            let crossing = GetWindowRect(submenu.trigger, &mut trigger) != 0
+                && GetWindowRect(submenu.hwnd, &mut popup) != 0
+                && pt.x >= trigger.right.min(popup.right)
+                && pt.x < trigger.left.max(popup.left)
+                && pt.y >= trigger.top.min(popup.top)
+                && pt.y < trigger.bottom.max(popup.bottom);
+            dismiss_submenu = !in_submenu && !crossing && hit != submenu.trigger;
+        }
+        let inside = in_fly || hit == f.badge || bridge || in_submenu;
         let down = (GetAsyncKeyState(VK_LBUTTON as i32) | GetAsyncKeyState(VK_RBUTTON as i32)) < 0;
         let new_down = down && !f.down;
         f.down = down;
@@ -618,11 +969,10 @@ unsafe fn timer() {
         }
         // An initial inactive notification is not a departure. In particular,
         // SetForegroundWindow may be denied for this no-activate taskbar anchor.
-        // Leave that menu usable by mouse; use an actual lost foreground only
-        // after activation, with a short grace for transient focus changes.
+        // Keep mouse input available when activation is denied. Poll as a
+        // fallback when deactivation didn't identify the new active window.
         if f.was_active {
-            let fg = GetForegroundWindow();
-            if fg == f.hwnd || IsChild(f.hwnd, fg) != 0 {
+            if f.contains_window(GetForegroundWindow()) {
                 f.inactive_ticks = 0;
             } else {
                 f.inactive_ticks = f.inactive_ticks.saturating_add(1);
@@ -633,22 +983,24 @@ unsafe fn timer() {
             || GetAsyncKeyState(VK_ESCAPE as i32) < 0
             || f.inactive_ticks >= 2
             || (new_down && !inside)
-            || (!f.menu && !f.hold && f.outside >= 4)
+            || (!f.page.is_menu() && !f.hold && f.outside >= 4)
     });
     if quit {
         close();
+    } else if dismiss_submenu {
+        close_submenu();
     }
 }
 pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
-    let Some((h, buttons)) =
-        FLY.with(|v| v.borrow().as_ref().map(|f| (f.hwnd, f.children.clone())))
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+    let Some((h, page, start)) =
+        FLY.with(|v| v.borrow().as_ref().map(|f| (f.hwnd, f.page, f.start)))
     else {
         return false;
     };
     if msg.hwnd != h && IsChild(h, msg.hwnd) == 0 {
-        return false;
-    }
-    if msg.message != WM_KEYDOWN {
         return false;
     }
     let key = msg.wParam as u16;
@@ -656,12 +1008,50 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
         close();
         return true;
     }
-    if matches!(key, VK_TAB | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+    close_submenu();
+    if page.is_menu() && matches!(key, VK_LEFT | VK_RIGHT) {
+        menu_input(null_mut(), true);
+        if key == VK_LEFT && page == Page::Placement && start == 0 {
+            fire(FIRST);
+        } else if key == VK_RIGHT
+            && page == Page::Context
+            && FLY.with(|v| {
+                v.borrow().as_ref().is_some_and(|f| {
+                    let id = GetDlgCtrlID(GetFocus()) as usize;
+                    id.checked_sub(FIRST)
+                        .and_then(|i| f.rows.get(f.start + i))
+                        .is_some_and(|r| matches!(r.action, Action::PlacementMenu))
+                })
+            })
+        {
+            fire(GetDlgCtrlID(GetFocus()) as usize);
+        }
+        return true;
+    }
+    if matches!(
+        key,
+        VK_TAB | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END
+    ) {
         let back =
             matches!(key, VK_UP | VK_LEFT) || (key == VK_TAB && GetKeyState(VK_SHIFT as i32) < 0);
-        if !buttons.is_empty() {
-            let i = buttons.iter().position(|b| *b == GetFocus()).unwrap_or(0);
-            SetFocus(buttons[(i + if back { buttons.len() - 1 } else { 1 }) % buttons.len()]);
+        let next = FLY.with(|v| {
+            let state = v.borrow();
+            let buttons = &state.as_ref()?.children;
+            let i = buttons.iter().position(|b| *b == GetFocus());
+            match (key, i) {
+                (VK_HOME, _) => buttons.first(),
+                (VK_END, _) => buttons.last(),
+                (_, None) if back => buttons.last(),
+                (_, None) => buttons.first(),
+                (_, Some(i)) => {
+                    buttons.get((i + if back { buttons.len() - 1 } else { 1 }) % buttons.len())
+                }
+            }
+            .copied()
+        });
+        menu_input(null_mut(), true);
+        if let Some(next) = next {
+            SetFocus(next);
         }
         FLY.with(|v| {
             if let Some(f) = v.borrow_mut().as_mut() {
@@ -671,11 +1061,15 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
         return true;
     }
     if key == VK_RETURN {
+        menu_input(null_mut(), true);
         let id = GetDlgCtrlID(GetFocus());
         if id > 0 {
             fire(id as usize);
         }
         return true;
+    }
+    if page.is_menu() && key == VK_SPACE {
+        menu_input(null_mut(), true);
     }
     false
 }
@@ -691,8 +1085,24 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                 if let Some(f) = v.borrow().as_ref() {
                     let u = |n| px(n, f.dpi);
                     fill(dc, &r, f.colors.bg);
-                    rounded(dc, r, u(24), f.colors.bg, Some(f.colors.border));
-                    if !f.menu {
+                    let menu = f.page.is_menu();
+                    rounded(
+                        dc,
+                        r,
+                        u(if menu { 16 } else { 24 }),
+                        f.colors.bg,
+                        Some(f.colors.border),
+                    );
+                    if let Some(top) = f.separator.filter(|_| h == f.hwnd) {
+                        let line = RECT {
+                            left: u(12),
+                            top,
+                            right: r.right - u(12),
+                            bottom: top + u(1),
+                        };
+                        fill(dc, &line, f.colors.border);
+                    }
+                    if !menu {
                         r.left = u(18);
                         r.top = u(5);
                         r.bottom = u(32);
@@ -716,18 +1126,25 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                 if let Some(f) = v.borrow().as_ref() {
                     let id = d.CtlID as usize;
                     let u = |n| px(n, f.dpi);
-                    let mut pt = POINT::default();
-                    GetCursorPos(&mut pt);
-                    let hot = WindowFromPoint(pt) == d.hwndItem
-                        || d.itemState & (ODS_FOCUS | ODS_SELECTED) != 0;
+                    let menu = f.page.is_menu();
+                    let focus = d.itemState & ODS_FOCUS != 0 && (!menu || f.keyboard);
+                    let pressed = d.itemState & ODS_SELECTED != 0;
+                    let hot = if menu {
+                        f.hot == d.hwndItem
+                    } else {
+                        let mut pt = POINT::default();
+                        GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == d.hwndItem
+                    };
                     let p = f.colors;
                     let r = d.rcItem;
-                    let row = id.checked_sub(FIRST).and_then(|i| f.rows.get(f.start + i));
+                    let row = row_for_id(f, id);
                     let marker = row.and_then(|r| r.marker);
-                    let active = hot || marker.is_some();
+                    let expanded = f.submenu.as_ref().is_some_and(|s| s.trigger == d.hwndItem);
+                    let active = hot || focus || pressed || expanded || (!menu && marker.is_some());
                     fill(d.hDC, &r, p.bg);
                     if active {
-                        rounded(d.hDC, r, u(12), p.active, None);
+                        let border = (menu && (pressed || focus)).then_some(p.accent);
+                        rounded(d.hDC, r, u(if menu { 8 } else { 12 }), p.active, border);
                     }
                     let (name, ico) =
                         row.map(|r| (r.name.as_str(), r.icon))
@@ -736,32 +1153,72 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             } else {
                                 ("Далее", "\u{E72A}")
                             });
+                    let trailing = if row.is_some_and(|r| matches!(r.action, Action::PlacementMenu))
+                    {
+                        "\u{E76C}"
+                    } else if menu && marker.is_some() {
+                        "\u{E73E}"
+                    } else {
+                        ""
+                    };
                     let icon_box = RECT {
                         left: r.left + u(8),
                         right: r.left + u(30),
                         ..r
                     };
-                    label(
-                        d.hDC,
-                        ico,
-                        icon_box,
-                        f.symbols,
-                        if active { p.selected } else { p.accent },
-                        DT_CENTER,
-                    );
+                    if !ico.is_empty() {
+                        label(
+                            d.hDC,
+                            ico,
+                            icon_box,
+                            f.symbols,
+                            if active {
+                                p.selected
+                            } else if menu {
+                                p.text
+                            } else {
+                                p.accent
+                            },
+                            DT_CENTER,
+                        );
+                    }
                     label(
                         d.hDC,
                         name,
                         RECT {
                             left: r.left + u(34),
-                            right: r.right - u(if marker.is_some() { 73 } else { 8 }),
+                            right: r.right
+                                - u(if !menu && marker.is_some() {
+                                    73
+                                } else if !trailing.is_empty() {
+                                    33
+                                } else {
+                                    8
+                                }),
                             ..r
                         },
                         f.font,
                         if active { p.selected } else { p.text },
                         DT_LEFT,
                     );
-                    if let Some(marker) = marker {
+                    if !trailing.is_empty() {
+                        label(
+                            d.hDC,
+                            trailing,
+                            RECT {
+                                left: r.right - u(30),
+                                right: r.right - u(8),
+                                ..r
+                            },
+                            f.symbols,
+                            if marker.is_some() && !active {
+                                p.accent
+                            } else {
+                                p.selected
+                            },
+                            DT_CENTER,
+                        );
+                    } else if let Some(marker) = marker {
                         label(
                             d.hDC,
                             marker,
@@ -775,7 +1232,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             DT_RIGHT,
                         );
                     }
-                    if d.itemState & ODS_FOCUS != 0 {
+                    if !menu && focus {
                         DrawFocusRect(d.hDC, &r);
                     }
                 }
@@ -793,16 +1250,33 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
             0
         }
         WM_MOUSEACTIVATE => FLY.with(|v| {
-            if v.borrow().as_ref().is_some_and(|f| f.hwnd == h && f.menu) {
+            if v.borrow()
+                .as_ref()
+                .is_some_and(|f| f.hwnd == h && f.page.is_menu())
+            {
                 MA_ACTIVATE as isize
             } else {
                 MA_NOACTIVATE as isize
             }
         }),
         WM_ACTIVATE => {
-            if (wp & 0xffff) != WA_INACTIVE as usize && GetForegroundWindow() == h {
+            if (wp & 0xffff) == WA_INACTIVE as usize {
+                if lp != 0
+                    && FLY.with(|v| {
+                        v.borrow().as_ref().is_some_and(|f| {
+                            f.was_active && f.contains_window(h) && !f.contains_window(lp as HWND)
+                        })
+                    })
+                {
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                }
+            } else if GetForegroundWindow() == h {
                 FLY.with(|v| {
-                    if let Some(f) = v.borrow_mut().as_mut().filter(|f| f.hwnd == h && f.menu) {
+                    if let Some(f) = v
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|f| f.page.is_menu() && f.contains_window(h))
+                    {
                         f.was_active = true;
                         f.inactive_ticks = 0;
                     }
