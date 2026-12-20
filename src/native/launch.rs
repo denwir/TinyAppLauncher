@@ -1,6 +1,7 @@
 use applauncher::{valid_app_path, AppEntry};
 use std::{
     ffi::c_void,
+    io,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
@@ -9,8 +10,12 @@ use std::{
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::ERROR_FILE_NOT_FOUND,
+        Foundation::{ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND},
         System::{Com::*, Registry::*},
+        UI::{
+            Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
     },
 };
 type V = *mut c_void;
@@ -112,6 +117,57 @@ fn is_exe(p: &Path) -> bool {
             .and_then(|x| x.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
 }
+fn open_with_windows(exe: &Path, args: &str, directory: Option<&Path>) -> io::Result<()> {
+    let exe = wide(exe);
+    let args = (!args.is_empty()).then(|| super::w(args));
+    let directory = directory.map(wide);
+    let verb = super::w("open");
+    unsafe {
+        let hr = CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        if hr < 0 {
+            return Err(io::Error::other(format!("COM HRESULT 0x{:08X}", hr as u32)));
+        }
+        let _apartment = Apartment;
+        // The launch worker has no Windows message loop. Wait for the shell
+        // to complete the launch request, including any UAC decision.
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb.as_ptr(),
+            lpFile: exe.as_ptr(),
+            lpParameters: args.as_ref().map_or(null(), |s| s.as_ptr()),
+            lpDirectory: directory.as_ref().map_or(null(), |s| s.as_ptr()),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn finish_launch(
+    direct: io::Result<()>,
+    open: impl FnOnce() -> io::Result<()>,
+) -> Result<(), String> {
+    match direct {
+        Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) => {
+            open().map_err(|e| {
+                if e.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                    "Запрос прав администратора отменён.".to_owned()
+                } else {
+                    format!("Windows не смогла выполнить запуск с повышением прав: {e}")
+                }
+            })
+        }
+        result => result.map_err(|e| e.to_string()),
+    }
+}
+
 pub fn dispatch(a: &AppEntry) -> Result<(), String> {
     if !valid_app_path(&a.path) {
         return Err("Неподдерживаемый тип приложения".into());
@@ -126,13 +182,17 @@ pub fn dispatch(a: &AppEntry) -> Result<(), String> {
     }
     let mut cmd = Command::new(&exe);
     if !args.is_empty() {
-        cmd.raw_arg(args);
+        cmd.raw_arg(&args);
     }
-    if let Some(dir) = wd.as_deref().or_else(|| exe.parent()) {
+    let directory = wd.as_deref().or_else(|| exe.parent());
+    if let Some(dir) = directory {
         cmd.current_dir(dir);
     }
-    cmd.spawn().map(drop).map_err(|e| e.to_string())
+    finish_launch(cmd.spawn().map(drop), || {
+        open_with_windows(&exe, &args, directory)
+    })
 }
+
 pub fn startup(enabled: bool) -> Result<(), String> {
     let key = super::w("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let name = super::w("Denwir.AppLauncher");
@@ -177,5 +237,38 @@ pub fn startup(enabled: bool) -> Result<(), String> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_fallback_is_used_only_for_elevation_required() {
+        let elevation_required = || {
+            Err(io::Error::from_raw_os_error(
+                ERROR_ELEVATION_REQUIRED as i32,
+            ))
+        };
+        assert!(finish_launch(elevation_required(), || Ok(())).is_ok());
+        assert!(finish_launch(Ok(()), || panic!("direct launch already succeeded")).is_ok());
+        let missing = io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32);
+        let message = missing.to_string();
+        assert_eq!(
+            finish_launch(Err(missing), || panic!("unrelated errors must not retry")),
+            Err(message)
+        );
+    }
+
+    #[test]
+    fn canceled_elevation_is_reported_as_a_failed_step() {
+        let result = finish_launch(
+            Err(io::Error::from_raw_os_error(
+                ERROR_ELEVATION_REQUIRED as i32,
+            )),
+            || Err(io::Error::from_raw_os_error(ERROR_CANCELLED as i32)),
+        );
+        assert_eq!(result, Err("Запрос прав администратора отменён.".into()));
     }
 }

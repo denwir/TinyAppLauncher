@@ -28,6 +28,16 @@ pub enum Theme {
     Dark,
     Light,
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetPlacement {
+    Left,
+    #[default]
+    Right,
+    BeforeIcons,
+    NextToIcons,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -37,6 +47,8 @@ pub struct Config {
     pub startup: bool,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub widget_placement: WidgetPlacement,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -46,6 +58,7 @@ impl Default for Config {
             profiles: vec![],
             startup: false,
             theme: Theme::System,
+            widget_placement: WidgetPlacement::default(),
         }
     }
 }
@@ -244,6 +257,26 @@ pub fn verified_slot(
     size: i32,
     margin: i32,
 ) -> Option<Rect> {
+    verified_widget_slot(
+        panel,
+        group,
+        tray,
+        occupied,
+        size,
+        margin,
+        WidgetPlacement::NextToIcons,
+    )
+}
+
+pub fn verified_widget_slot(
+    panel: Rect,
+    group: Rect,
+    tray: Rect,
+    occupied: &[Rect],
+    size: i32,
+    margin: i32,
+    placement: WidgetPlacement,
+) -> Option<Rect> {
     if !panel.valid()
         || !group.valid()
         || !tray.valid()
@@ -260,38 +293,78 @@ pub fn verified_slot(
     if size > height {
         return None;
     }
-    let top = panel.top.checked_add((height - size) / 2)?;
+    let center = panel.top.checked_add((height - size) / 2)?;
+    let last_top = panel.bottom.checked_sub(size)?;
+    let gap = match placement {
+        WidgetPlacement::Left => (panel.left, group.left, false),
+        WidgetPlacement::Right => (group.right, tray.left, true),
+        WidgetPlacement::BeforeIcons => (panel.left, group.left, true),
+        WidgetPlacement::NextToIcons => (group.right, tray.left, false),
+    };
+    if let Some(slot) = slot_at_height(gap, center, size, margin, occupied) {
+        return Some(slot);
+    }
+
+    // Keep the normal centered placement when possible. A resize border
+    // crossing one edge of the taskbar can leave room on the other side.
+    let mut alternatives: Vec<_> = occupied
+        .iter()
+        .flat_map(|r| {
+            [Some(r.bottom), r.top.checked_sub(size)]
+                .into_iter()
+                .flatten()
+        })
+        .filter(|&top| top != center && (panel.top..=last_top).contains(&top))
+        .collect();
+    alternatives.sort_unstable_by_key(|&top| (top.abs_diff(center), top));
+    alternatives.dedup();
+    alternatives
+        .into_iter()
+        .find_map(|top| slot_at_height(gap, top, size, margin, occupied))
+}
+
+fn slot_at_height(
+    (left, right, from_right): (i32, i32, bool),
+    top: i32,
+    size: i32,
+    margin: i32,
+    occupied: &[Rect],
+) -> Option<Rect> {
     let bottom = top.checked_add(size)?;
-    let mut x = group.right.checked_add(margin)?;
+    let mut x = if from_right {
+        right.checked_sub(margin)?.checked_sub(size)?
+    } else {
+        left.checked_add(margin)?
+    };
     loop {
-        let right = x.checked_add(size)?;
-        if right.checked_add(margin)? > tray.left {
+        let end = x.checked_add(size)?;
+        let padded_left = x.checked_sub(margin)?;
+        let padded_right = end.checked_add(margin)?;
+        if padded_left < left || padded_right > right {
             return None;
         }
         let r = Rect {
             left: x,
             top,
-            right,
+            right: end,
             bottom,
         };
         let padded = Rect {
-            left: x.checked_sub(margin)?,
-            right: right.checked_add(margin)?,
+            left: padded_left,
+            right: padded_right,
             ..r
         };
-        if let Some(max) = occupied
-            .iter()
-            .filter(|o| o.intersects(padded))
-            .map(|o| o.right)
-            .max()
-        {
-            let next = max.checked_add(margin)?;
-            if next <= x {
-                return None;
-            }
-            x = next;
+        let overlaps = occupied.iter().filter(|o| o.intersects(padded));
+        if from_right {
+            let Some(edge) = overlaps.map(|o| o.left).min() else {
+                return Some(r);
+            };
+            x = edge.checked_sub(margin)?.checked_sub(size)?;
         } else {
-            return Some(r);
+            let Some(edge) = overlaps.map(|o| o.right).max() else {
+                return Some(r);
+            };
+            x = edge.checked_add(margin)?;
         }
     }
 }
@@ -314,8 +387,7 @@ pub fn startup_mode(args: impl IntoIterator<Item = String>) -> StartupMode {
     }
 }
 
-/// Prefer the gap beside (never inside) the validated notification area. This is
-/// the same checked geometry as `verified_slot` applied to mirrored coordinates.
+/// Prefer the gap beside the validated notification area.
 pub fn verified_slot_near_tray(
     panel: Rect,
     group: Rect,
@@ -324,24 +396,13 @@ pub fn verified_slot_near_tray(
     size: i32,
     margin: i32,
 ) -> Option<Rect> {
-    fn mirror(r: Rect) -> Option<Rect> {
-        Some(Rect {
-            left: r.right.checked_neg()?,
-            right: r.left.checked_neg()?,
-            ..r
-        })
-    }
-    let mirrored: Vec<_> = occupied
-        .iter()
-        .copied()
-        .map(mirror)
-        .collect::<Option<_>>()?;
-    mirror(verified_slot(
-        mirror(panel)?,
-        mirror(tray)?,
-        mirror(group)?,
-        &mirrored,
+    verified_widget_slot(
+        panel,
+        group,
+        tray,
+        occupied,
         size,
         margin,
-    )?)
+        WidgetPlacement::Right,
+    )
 }

@@ -1,0 +1,24 @@
+# AppLauncher contributor instructions
+
+The AppLauncher Rust crate is at the repository root. Start with `README.md` for setup and `docs/PREVIEW3-ACCEPTANCE.md` for the Preview 3 acceptance criteria. Consult `docs/SPEC.md`, `docs/ARCHITECTURE.md`, and `docs/TEST-PLAN.md` for feature behavior and verification.
+
+## Code and assets
+
+- `src/lib.rs` contains profile and configuration logic, launch ordering, and startup argument parsing. `src/placement.rs` handles taskbar placement. `src/native/mod.rs` connects the placement logic and application state to Win32 events. The other `native/` modules implement the taskbar surfaces, editor, About window, and Windows launch adapter.
+- Preserve the approved Graphite + Mint design, icon A in `assets/`, and Segoe UI. Use `docs/DESIGN-SYSTEM.md` for component states and `docs/design/` for the source mockups. Hover highlights the badge and shows profiles, left-click runs the main profile, and right-click offers «Профили», «Положение виджета», «О программе», and «Выход».
+- Keep taskbar placement event-driven. Hide the badge and discard stale input surfaces when safe placement can no longer be established. Preserve launch order, continue after a failed step, and keep application autostart opt-in. Starting AppLauncher must never start a profile automatically.
+
+## Build and verification
+
+Run these commands from the repository root with stable Rust, Windows x64 MSVC, and the Windows SDK. Check that the release build can find `rc.exe` so it embeds the Explorer icon. The Windows workflow in `.github/workflows/windows-ci.yml` runs the same checks.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+```
+
+The contract tests in `tests/` cover core behavior, placement, and startup. Windows 11 Explorer behavior requires a native desktop run. For taskbar regressions, reproduce the scenario on the unchanged baseline first. Run `AppLauncher.exe --diagnose-placement` before opening the visible instance. Verify the actual Windows tooltip over a pinned, non-running app and record the result separately from thumbnail and synthetic checks. Consult `docs/evidence/TEST-STATUS-RU.md` for prior results and outstanding checks.
+
+Use a separate portable copy, isolated `LOCALAPPDATA`, harmless launch fixtures, and disabled autostart for manual QA. If an existing instance occupies the taskbar, ask the user to close it through «Выход». Keep the installed copy, real profiles, and system settings intact. The original Preview 3 handoff is saved locally in the Git-ignored `.local-baselines/` directory, with its portable ZIP under `artifacts/` inside the handoff archive. Keep built executables out of source control and get explicit authorization before committing or publishing to GitHub.

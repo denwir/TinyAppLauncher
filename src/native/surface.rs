@@ -6,6 +6,9 @@ use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Profiles,
+    ContextMenu,
+    PlacementMenu,
+    Placement(WidgetPlacement),
     About,
     Exit,
     Profile(u64),
@@ -14,7 +17,7 @@ pub(super) enum Action {
 struct Row {
     name: String,
     icon: &'static str,
-    primary: bool,
+    marker: Option<&'static str>,
     action: Action,
 }
 struct Fly {
@@ -53,7 +56,7 @@ fn px(n: i32, dpi: i32) -> i32 {
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
 }
-unsafe fn contrast() -> bool {
+pub(super) unsafe fn contrast() -> bool {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     let mut hc = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
@@ -192,19 +195,43 @@ unsafe fn font(face: &str, size: i32, weight: i32, dpi: i32) -> HFONT {
         w(face).as_ptr(),
     )
 }
-fn make_rows(c: &Config, menu: bool) -> Vec<Row> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Profiles,
+    Context,
+    Placement,
+}
+
+fn make_rows(c: &Config, page: Page) -> Vec<Row> {
     let r = |s: &str, i, a| Row {
         name: s.to_owned(),
         icon: i,
         action: a,
-        primary: matches!(a, Action::Profile(id) if Some(id) == c.primary),
+        marker: match a {
+            Action::Profile(id) if Some(id) == c.primary => Some("Основной"),
+            Action::Placement(p) if p == c.widget_placement => Some("Выбрано"),
+            _ => None,
+        },
     };
-    if menu {
+    if page == Page::Context {
         return vec![
             r("Профили", "\u{E8FD}", Action::Profiles),
+            r("Положение виджета", "\u{E76C}", Action::PlacementMenu),
             r("О программе", "\u{E946}", Action::About),
             r("Выход", "\u{E8BB}", Action::Exit),
         ];
+    }
+    if page == Page::Placement {
+        return std::iter::once(r("Назад", "\u{E72B}", Action::ContextMenu))
+            .chain(ui::PLACEMENTS.map(|(placement, name)| {
+                let icon = if placement == c.widget_placement {
+                    "\u{E73E}"
+                } else {
+                    ""
+                };
+                r(name, icon, Action::Placement(placement))
+            }))
+            .collect();
     }
     if c.profiles.is_empty() {
         return vec![r("Создать профиль", "\u{E710}", Action::Profiles)];
@@ -330,8 +357,8 @@ unsafe fn children() {
                 top,
                 bottom: top + u(35),
             };
-            let accessible_name = if row.primary {
-                format!("{} · Основной", row.name)
+            let accessible_name = if let Some(marker) = row.marker {
+                format!("{} · {marker}", row.name)
             } else {
                 row.name.clone()
             };
@@ -390,7 +417,24 @@ pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool) {
     if FLY.with(|v| v.borrow().as_ref().is_some_and(|f| f.menu || !menu)) {
         return;
     }
+    show(badge, c, if menu { Page::Context } else { Page::Profiles });
+}
+
+pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, placement: bool) {
+    show(
+        badge,
+        c,
+        if placement {
+            Page::Placement
+        } else {
+            Page::Context
+        },
+    );
+}
+
+unsafe fn show(badge: HWND, c: &Config, page: Page) {
     close();
+    let menu = page != Page::Profiles;
     let mut anchor = RECT::default();
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -406,9 +450,9 @@ pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool) {
         dpi => dpi as i32,
     };
     let u = |n| px(n, dpi);
-    let rows = make_rows(c, menu);
+    let rows = make_rows(c, page);
     let room = (anchor.top - mi.rcWork.top - u(12)).min(mi.rcWork.bottom - mi.rcWork.top);
-    let width = u(if menu { 220 } else { 296 });
+    let width = u(if page == Page::Context { 220 } else { 296 });
     let head = u(if menu { 9 } else { 34 });
     let capacity = ((room - head - u(50)) / u(35)).clamp(1, 10) as usize;
     let height = head
@@ -679,8 +723,8 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let p = f.colors;
                     let r = d.rcItem;
                     let row = id.checked_sub(FIRST).and_then(|i| f.rows.get(f.start + i));
-                    let primary = row.is_some_and(|r| r.primary);
-                    let active = hot || primary;
+                    let marker = row.and_then(|r| r.marker);
+                    let active = hot || marker.is_some();
                     fill(d.hDC, &r, p.bg);
                     if active {
                         rounded(d.hDC, r, u(12), p.active, None);
@@ -710,17 +754,17 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                         name,
                         RECT {
                             left: r.left + u(34),
-                            right: r.right - u(if primary { 73 } else { 8 }),
+                            right: r.right - u(if marker.is_some() { 73 } else { 8 }),
                             ..r
                         },
                         f.font,
                         if active { p.selected } else { p.text },
                         DT_LEFT,
                     );
-                    if primary {
+                    if let Some(marker) = marker {
                         label(
                             d.hDC,
-                            "Основной",
+                            marker,
                             RECT {
                                 left: r.right - u(70),
                                 right: r.right - u(9),

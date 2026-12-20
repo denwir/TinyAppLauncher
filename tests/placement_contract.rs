@@ -1,4 +1,6 @@
-use applauncher::{verified_slot, verified_slot_near_tray, Rect};
+use applauncher::{
+    verified_slot, verified_slot_near_tray, verified_widget_slot, Rect, WidgetPlacement,
+};
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {
@@ -6,6 +8,52 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         top,
         right,
         bottom,
+    }
+}
+
+#[test]
+fn positions_choose_the_requested_edge_of_the_taskbar_gap() {
+    let panel = rect(-600, 100, 400, 148);
+    let group = rect(-100, 100, 80, 148);
+    let tray = rect(300, 100, 400, 148);
+    let start_and_search = rect(-600, 100, -500, 148);
+    for (placement, expected_x) in [
+        (WidgetPlacement::Left, -494),
+        (WidgetPlacement::Right, 262),
+        (WidgetPlacement::BeforeIcons, -138),
+        (WidgetPlacement::NextToIcons, 86),
+    ] {
+        assert_eq!(
+            verified_widget_slot(panel, group, tray, &[start_and_search], 32, 6, placement),
+            Some(rect(expected_x, 108, expected_x + 32, 140))
+        );
+    }
+}
+
+#[test]
+fn alternate_slots_stay_on_the_requested_side_and_clear_other_widgets() {
+    let panel = rect(0, 100, 1000, 148);
+    let group = rect(420, 100, 560, 148);
+    let tray = rect(900, 100, 1000, 148);
+    let overlay = rect(859, 105, 897, 143);
+    assert_eq!(
+        verified_widget_slot(
+            panel,
+            group,
+            tray,
+            &[overlay],
+            32,
+            6,
+            WidgetPlacement::Right
+        ),
+        Some(rect(821, 108, 853, 140))
+    );
+    let full_right = rect(560, 105, 900, 143);
+    for placement in [WidgetPlacement::Right, WidgetPlacement::NextToIcons] {
+        assert_eq!(
+            verified_widget_slot(panel, group, tray, &[full_right], 32, 6, placement),
+            None
+        );
     }
 }
 
@@ -31,6 +79,31 @@ fn taskbar_slot_is_vertically_centered_with_clearance_on_both_sides() {
     assert_eq!(
         (slot.left, slot.top, slot.right, slot.bottom),
         (518, 108, 550, 140)
+    );
+}
+
+#[test]
+fn taskbar_slot_can_fit_below_a_maximized_windows_input_border() {
+    let panel = rect(0, 1392, 3440, 1440);
+    let group = rect(1280, 1392, 2160, 1440);
+    let tray = rect(3092, 1392, 3440, 1440);
+    let border = rect(-8, -8, 3448, 1400);
+    let position = WidgetPlacement::BeforeIcons;
+    assert_eq!(
+        verified_widget_slot(panel, group, tray, &[border], 34, 6, position),
+        Some(rect(1240, 1400, 1274, 1434)),
+    );
+    assert_eq!(
+        verified_widget_slot(
+            panel,
+            group,
+            tray,
+            &[rect(-8, -8, 3448, 1407)],
+            34,
+            6,
+            position
+        ),
+        None,
     );
 }
 

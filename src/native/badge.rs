@@ -1,7 +1,18 @@
-//! An independent layered HWND, with the embedded icon as its only visible content.
+//! Layered taskbar badge with an event-driven hover highlight.
 use super::*;
 
-pub(super) unsafe fn pixels(hwnd: HWND, (x, y, width, height): Slot) -> bool {
+pub(super) unsafe fn hover(hwnd: HWND, hovered: bool) {
+    let mut r = RECT::default();
+    if IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+        pixels(
+            hwnd,
+            (r.left, r.top, r.right - r.left, r.bottom - r.top),
+            hovered,
+        );
+    }
+}
+
+pub(super) unsafe fn pixels(hwnd: HWND, (x, y, width, height): Slot, hovered: bool) -> bool {
     if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
         return false;
     }
@@ -54,11 +65,39 @@ pub(super) unsafe fn pixels(hwnd: HWND, (x, y, width, height): Slot) -> bool {
             GdiFlush();
             let rgba = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), pixel_count);
             if drawn && rgba.iter().any(|pixel| pixel[3] != 0) {
-                for pixel in rgba {
+                let high = hovered && surface::contrast();
+                let accent = if high {
+                    GetSysColor(COLOR_HIGHLIGHT)
+                } else {
+                    RGB_MINT
+                };
+                let radius = (width.min(height) * 7 / 34).max(1);
+                for (i, pixel) in rgba.iter_mut().enumerate() {
                     if pixel[3] == 0 {
                         // Windows hit-tests the alpha of a layered window. Keep the
                         // verified square reachable for hover/RMB without an opaque tile.
                         *pixel = [0, 0, 0, 1];
+                        if hovered {
+                            let px = i as i32 % width;
+                            let py = i as i32 / width;
+                            let edge = px.min(width - 1 - px).min(py.min(height - 1 - py));
+                            let dx = (radius - px.min(width - 1 - px)).max(0);
+                            let dy = (radius - py.min(height - 1 - py)).max(0);
+                            let d = dx * dx + dy * dy;
+                            if d < radius * radius {
+                                let border = edge < 1 || d >= (radius - 1) * (radius - 1);
+                                let alpha: u32 = if high {
+                                    255
+                                } else if border {
+                                    148
+                                } else {
+                                    42
+                                };
+                                let channel =
+                                    |shift: u32| (((accent >> shift) & 0xff) * alpha / 255) as u8;
+                                *pixel = [channel(16), channel(8), channel(0), alpha as u8];
+                            }
+                        }
                     }
                 }
                 updated = UpdateLayeredWindow(
@@ -89,3 +128,4 @@ pub(super) unsafe fn pixels(hwnd: HWND, (x, y, width, height): Slot) -> bool {
     DeleteDC(dc);
     updated
 }
+const RGB_MINT: u32 = 0x00d4ea83;

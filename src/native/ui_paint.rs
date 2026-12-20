@@ -391,7 +391,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let pressed = d.itemState & ODS_SELECTED != 0;
         let primary = matches!(id, SAVE | NEW_PROFILE | COMMIT_APP);
-        let outside = if matches!(id, 14 | GENERAL | RUN | 33 | SAVE | ABORT_APP | COMMIT_APP) {
+        let outside = if matches!(id, 14 | GENERAL | RUN | 33 | SAVE) {
             p.panel
         } else {
             p.base
@@ -426,10 +426,16 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 a.focus(a.rr(w - 57, (h - 26) / 2, 42, 26));
             }
             return 1;
-        } else if id == THEME {
+        } else if matches!(id, THEME | PLACE_VALUE) {
             a.rect(0, 0, w, h, p.card);
             a.rect(0, h - 1, w, 1, p.line);
             a.round(5, (h - 34) / 2, w - 18, 34, 7, bg, p.line);
+            a.txt(&t, 14, 0, w - 48, h, 12, false, foreground, ONE);
+            a.txt("⌄", w - 36, 0, 18, h, 15, false, foreground, CENTER);
+            if d.itemState & ODS_FOCUS != 0 {
+                a.focus(a.rr(8, (h - 28) / 2, w - 24, 28));
+            }
+            return 1;
         } else if id == PRIMARY {
             a.round(0, 0, w, h, 5, p.active, p.active);
         } else if id == GENERAL && PAGE.get() != Page::General && !pressed {
@@ -460,6 +466,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             ROW_UP => "⌃",
             ROW_DOWN => "⌄",
             ROW_MINUS => "···",
+            ADD_CLOSE => "×",
             _ => &t,
         };
         let pad = if matches!(id, PRIMARY | 21 | RUN | NEW_PROFILE | GENERAL) {
@@ -477,6 +484,8 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 17
             } else if id == PRIMARY {
                 11
+            } else if id == ADD_CLOSE {
+                18
             } else if id == GENERAL {
                 14
             } else {
@@ -504,18 +513,18 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     };
     a.rect(0, 0, w, h, outside);
     match id {
-        TITLE => a.txt(
+        TITLE | ADD_TITLE => a.txt(
             &t,
             0,
             0,
             w,
             h,
-            if PAGE.get() == Page::Add { 23 } else { 28 },
+            if id == ADD_TITLE { 24 } else { 28 },
             true,
             p.text,
             ONE,
         ),
-        DESC => a.txt(&t, 0, 0, w, h, 13, false, p.muted, ONE),
+        DESC | ADD_DESC | ADD_HINT => a.txt(&t, 0, 0, w, h, 13, false, p.muted, ONE),
         12 | SECTION | APPEARANCE => a.txt(&t, 0, 0, w, h, 12, true, p.quiet, ONE),
         FOOT if PAGE.get() == Page::Profiles => {
             a.toggle(0, (h - 18) / 2, if STARTUP_ON.get() { 1.0 } else { 0.0 });
@@ -582,21 +591,6 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             a.round(0, 0, w, h, 9, p.card, p.line);
             a.txt(&t, 16, 6, w - 32, h - 12, 14, false, p.muted, CENTER);
         }
-        PLACE_VALUE => {
-            a.rect(0, 0, w, h, p.card);
-            a.rect(0, h - 1, w, 1, p.line);
-            a.txt(
-                &t,
-                0,
-                0,
-                w - 13,
-                h,
-                12,
-                false,
-                p.muted,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        }
         GENERAL_HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
         PLACE | THEME_LABEL | AUTOSTART_LABEL => {
             a.rect(0, 0, w, h, p.card);
@@ -622,4 +616,40 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         _ => a.txt(&t, 0, 0, w, h, 14, true, p.text, ONE),
     }
     1
+}
+
+pub(super) unsafe fn paint_add_app(h: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(h, &mut ps);
+    if dc.is_null() {
+        return;
+    }
+    let mut client = RECT::default();
+    GetClientRect(h, &mut client);
+    let p = pal();
+    let a = Canvas {
+        dc,
+        d: GetDpiForWindow(h).max(96) as i32,
+        r: client,
+        p,
+    };
+    a.round(0, 0, a.width(), a.height(), 12, p.base, p.line);
+    for id in [PATH, APP_NAME] {
+        let r = add_app::field(id);
+        let border = if GetFocus() == GetDlgItem(h, id as i32) {
+            p.accent
+        } else {
+            p.line
+        };
+        a.round(
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            7,
+            p.card,
+            border,
+        );
+    }
+    EndPaint(h, &ps);
 }
