@@ -204,13 +204,14 @@ pub(crate) unsafe fn foreground_blocks_taskbar(hwnd: HWND, shell: HWND) -> bool 
     // against candidate slots, so a safe adjacent space remains available.
     winrect(hwnd).is_none_or(|bounds| !bounds.valid() || bounds.contains(r(info.rcMonitor)))
 }
-type Slot = (i32, i32, i32, i32);
+pub(crate) type Slot = (i32, i32, i32, i32);
+pub(crate) type Proof = Result<(Slot, i32), &'static str>;
 pub(crate) const FOREGROUND_TRANSITION: &str = "foreground-transition";
 pub(crate) fn slot_padding(dpi: i32) -> i32 {
     (6 * dpi + 48) / 96
 }
 
-pub fn probe(placement: WidgetPlacement) -> Result<Slot, &'static str> {
+pub(crate) fn probe(placement: WidgetPlacement) -> Proof {
     unsafe {
         if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
             return Err("com");
@@ -219,7 +220,7 @@ pub fn probe(placement: WidgetPlacement) -> Result<Slot, &'static str> {
         let result = inspect(placement, &mut reason);
         CoUninitialize();
         result
-            .map(|b| (b.left, b.top, b.right - b.left, b.bottom - b.top))
+            .map(|(b, dpi)| ((b.left, b.top, b.right - b.left, b.bottom - b.top), dpi))
             .ok_or(reason)
     }
 }
@@ -300,6 +301,21 @@ unsafe fn native_slot(
     Err(reason)
 }
 
+fn prefer_large_slot(
+    size: i32,
+    compact: i32,
+    mut find: impl FnMut(i32) -> Result<Rect, &'static str>,
+) -> Result<Rect, &'static str> {
+    // Narrow gaps and resize borders can leave room only for the compact square.
+    find(size).or_else(|why| {
+        if size > compact {
+            find(compact)
+        } else {
+            Err(why)
+        }
+    })
+}
+
 unsafe fn taskbar_monitor(shell: HWND) -> Option<MONITORINFO> {
     let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONULL);
     let mut info = MONITORINFO {
@@ -325,7 +341,7 @@ fn reserves_bottom_strip(panel: Rect, monitor: &MONITORINFO) -> bool {
             })
 }
 
-unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<Rect> {
+unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<(Rect, i32)> {
     let shell = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     let explorer_pid = pid(shell);
     if shell.is_null()
@@ -524,17 +540,21 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     if !(72..=480).contains(&dpi) {
         return None;
     }
-    let sz = (34 * dpi + 48) / 96;
+    let compact = (34 * dpi + 48) / 96;
+    let inset_y = (4 * dpi + 48) / 96;
+    let size = (panel.bottom - panel.top - 2 * inset_y).clamp(compact, 256);
     let pad = slot_padding(dpi);
-    let slot = match native_slot(
-        shell,
-        panel,
-        group,
-        tray,
-        (sz, pad),
-        &mut occupied,
-        placement,
-    ) {
+    let slot = match prefer_large_slot(size, compact, |size| {
+        native_slot(
+            shell,
+            panel,
+            group,
+            tray,
+            (size, pad),
+            &mut occupied,
+            placement,
+        )
+    }) {
         Ok(slot) => slot,
         Err(why) => {
             *reason = why;
@@ -703,6 +723,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     *reason = "changed";
     if foreground_blocks_taskbar(foreground, shell)
         || IsWindowVisible(shell) == 0
+        || GetDpiForWindow(shell) != dpi as u32
         || winrect(shell)? != panel
         || winrect(tray_hwnd)? != tray
         || (position_unavailable && !reserves_bottom_strip(panel, &taskbar_monitor(shell)?))
@@ -712,12 +733,54 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     {
         return None;
     }
-    Some(slot)
+    Some((slot, dpi))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_border_falls_back_to_the_verified_compact_slot() {
+        let panel = Rect {
+            left: 0,
+            top: 100,
+            right: 1000,
+            bottom: 148,
+        };
+        let group = Rect {
+            left: 390,
+            right: 510,
+            ..panel
+        };
+        let tray = Rect { left: 850, ..panel };
+        let border = Rect {
+            top: 0,
+            bottom: 109,
+            ..panel
+        };
+        let find = |size| {
+            verified_widget_slot(
+                panel,
+                group,
+                tray,
+                &[border],
+                size,
+                6,
+                WidgetPlacement::NextToIcons,
+            )
+            .ok_or("no-gap")
+        };
+        assert_eq!(
+            prefer_large_slot(40, 34, find),
+            Ok(Rect {
+                left: 516,
+                top: 109,
+                right: 550,
+                bottom: 143
+            })
+        );
+    }
 
     #[test]
     fn missing_appbar_position_requires_the_entire_reserved_strip() {

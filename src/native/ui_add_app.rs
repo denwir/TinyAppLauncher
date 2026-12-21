@@ -41,6 +41,7 @@ struct Template {
 
 struct Dialog {
     scrim: HWND,
+    frame: Cell<HWND>,
     font: Cell<HFONT>,
     result: RefCell<Option<AppEntry>>,
 }
@@ -105,6 +106,33 @@ pub(in crate::native) unsafe fn place(owner: HWND) {
         height,
         SWP_NOACTIVATE | SWP_NOZORDER,
     );
+    crate::native::corners::position(h, data.frame.get());
+}
+
+unsafe fn update_frame(h: HWND, data: &Dialog) {
+    let old = data.frame.replace(null_mut());
+    if !old.is_null() {
+        DestroyWindow(old);
+    }
+    let p = paint::pal();
+    let dpi = GetDpiForWindow(h).max(96) as i32;
+    let frame = crate::native::corners::attach(h, dpi, p.base, p.line);
+    data.frame.set(frame);
+    if !frame.is_null() && IsWindowVisible(h) != 0 {
+        ShowWindow(frame, SW_SHOWNOACTIVATE);
+    }
+}
+
+pub(super) unsafe fn refresh_theme() {
+    let h = ACTIVE.get();
+    if h.is_null() {
+        return;
+    }
+    let data = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog;
+    if let Some(data) = data.as_ref() {
+        update_frame(h, data);
+        RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 
 unsafe fn layout(h: HWND, data: &Dialog) {
@@ -158,10 +186,7 @@ unsafe fn layout(h: HWND, data: &Dialog) {
             0,
         );
     }
-    let region = CreateRoundRectRgn(0, 0, u(WIDTH) + 1, u(HEIGHT) + 1, u(24), u(24));
-    if !region.is_null() && SetWindowRgn(h, region, 0) == 0 {
-        DeleteObject(region);
-    }
+    update_frame(h, data);
     RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -241,7 +266,19 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DRAWITEM => return paint::draw_item(lp),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return colors(h, msg, wp, lp),
         WM_ERASEBKGND => return 1,
-        WM_PAINT => paint::paint_add_app(h),
+        WM_SHOWWINDOW | WM_PAINT => {
+            let data = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog;
+            if let Some(data) = data.as_ref() {
+                if msg == WM_PAINT {
+                    paint::paint_add_app(h, data.frame.get());
+                } else {
+                    let frame = data.frame.get();
+                    if !frame.is_null() {
+                        ShowWindow(frame, if wp == 0 { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    }
+                }
+            }
+        }
         WM_LBUTTONDOWN => {
             let point = POINT {
                 x: lp as i16 as i32,
@@ -393,6 +430,7 @@ pub(super) unsafe fn show(owner: HWND) -> Option<AppEntry> {
     };
     let data = Dialog {
         scrim,
+        frame: Cell::new(null_mut()),
         font: Cell::new(null_mut()),
         result: RefCell::new(None),
     };

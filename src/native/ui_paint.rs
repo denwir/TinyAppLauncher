@@ -79,22 +79,7 @@ pub(super) unsafe fn set_palette(dark: bool, high: bool) {
     });
 }
 pub(super) unsafe fn font(size: i32, weight: i32, d: i32) -> HFONT {
-    CreateFontW(
-        -((size * d + 48) / 96),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        w("Segoe UI").as_ptr(),
-    )
+    typography::font(typography::TEXT, size, weight, d)
 }
 pub(super) unsafe fn fill(dc: HDC, r: RECT, color: u32) {
     SetDCBrushColor(dc, color);
@@ -127,18 +112,42 @@ impl Canvas {
     unsafe fn rect(&self, x: i32, y: i32, w: i32, h: i32, col: u32) {
         fill(self.dc, self.rr(x, y, w, h), col)
     }
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn round(&self, x: i32, y: i32, w: i32, h: i32, r: i32, fillcolor: u32, stroke: u32) {
-        let dc = self.dc;
-        let rf = self.rr(x, y, w, h);
-        let oldbrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        let oldpen = SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, fillcolor);
-        SetDCPenColor(dc, stroke);
-        let diameter = self.dx(r * 2);
-        RoundRect(dc, rf.left, rf.top, rf.right, rf.bottom, diameter, diameter);
-        SelectObject(dc, oldpen);
-        SelectObject(dc, oldbrush);
+    unsafe fn round(&self, r: RECT, backing: u32, bg: u32, border: u32) {
+        corners::control(self.dc, r, self.d, backing, bg, border);
+    }
+    unsafe fn setting_row(&self, id: usize) {
+        let save = SaveDC(self.dc);
+        let mut r = self.r;
+        let upper = matches!(id, STARTUP | AUTOSTART_LABEL);
+        if save != 0 {
+            IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
+            // Only the outside corners of a settings card are exposed.
+            let join = corners::radius(self.d);
+            if matches!(id, AUTOSTART_LABEL | PLACE | THEME_LABEL) {
+                r.right += join;
+            } else {
+                r.left -= join;
+            }
+            if upper {
+                r.bottom += join;
+            } else if matches!(id, PLACE | PLACE_VALUE) {
+                r.top -= join;
+            }
+        }
+        self.round(r, self.p.base, self.p.card, self.p.line);
+        if upper {
+            fill(
+                self.dc,
+                RECT {
+                    top: self.r.bottom - 1,
+                    ..self.r
+                },
+                self.p.line,
+            );
+        }
+        if save != 0 {
+            RestoreDC(self.dc, save);
+        }
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn txt(
@@ -163,11 +172,8 @@ impl Canvas {
         } else {
             SelectObject(dc, f)
         };
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, c);
-        let mut r = self.rr(x, y, w, h);
         let s = wstr(s);
-        DrawTextW(dc, s.as_ptr(), s.len() as i32, &mut r, align | DT_NOPREFIX);
+        draw_text(dc, &s, self.rr(x, y, w, h), c, align);
         if !old.is_null() {
             SelectObject(dc, old);
         }
@@ -175,28 +181,80 @@ impl Canvas {
             DeleteObject(f);
         }
     }
-    unsafe fn toggle(&self, x: i32, y: i32, t: f32) {
+    unsafe fn symbol(&self, glyph: &str, rect: RECT, size: i32, color: u32) {
+        let font = typography::font(typography::SYMBOLS, size, FW_NORMAL as i32, self.d);
+        if font.is_null() {
+            return;
+        }
+        let old = SelectObject(self.dc, font);
+        draw_text(self.dc, &wstr(glyph), rect, color, CENTER);
+        SelectObject(self.dc, old);
+        DeleteObject(font);
+    }
+    unsafe fn symbol_label(&self, glyph: &str, label: &str, id: usize, color: u32) {
+        let (text_size, icon_size, bold) = match id {
+            PRIMARY => (11, 13, false),
+            GENERAL => (14, 16, false),
+            _ => (12, 14, true),
+        };
+        let font = font(text_size, if bold { 700 } else { 400 }, self.d);
+        let old = if font.is_null() {
+            null_mut()
+        } else {
+            SelectObject(self.dc, font)
+        };
+        let chars = wstr(label);
+        let mut extent = SIZE::default();
+        GetTextExtentPoint32W(self.dc, chars.as_ptr(), chars.len() as i32, &mut extent);
+        let padding = self.dx(10);
+        let icon_width = self.dx(icon_size + 2);
+        let advance = icon_width + self.dx(6);
+        let start = if id == GENERAL {
+            self.r.left + padding
+        } else {
+            self.r.left + ((self.r.right - self.r.left - extent.cx - advance) / 2).max(padding)
+        };
+        draw_text(
+            self.dc,
+            &chars,
+            RECT {
+                left: start + advance,
+                right: self.r.right - padding,
+                ..self.r
+            },
+            color,
+            ONE,
+        );
+        if !old.is_null() {
+            SelectObject(self.dc, old);
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        self.symbol(
+            glyph,
+            RECT {
+                left: start,
+                right: start + icon_width,
+                ..self.r
+            },
+            icon_size,
+            color,
+        );
+    }
+    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32) {
         let enabled = t >= 0.5;
         let p = self.p;
+        let track = if enabled { p.accent } else { p.base };
         self.round(
-            x,
-            y,
-            34,
-            18,
-            9,
-            if enabled { p.accent } else { p.base },
+            self.rr(x, y, 34, 18),
+            backing,
+            track,
             if enabled { p.accent } else { p.quiet },
         );
         let knob = x + 3 + (15.0 * t).round() as i32;
-        self.round(
-            knob,
-            y + 3,
-            12,
-            12,
-            6,
-            if enabled { p.ink } else { p.quiet },
-            if enabled { p.ink } else { p.quiet },
-        );
+        let color = if enabled { p.ink } else { p.quiet };
+        self.round(self.rr(knob, y + 3, 12, 12), track, color, color);
     }
     unsafe fn focus(&self, r: RECT) {
         DrawFocusRect(self.dc, &r);
@@ -204,6 +262,20 @@ impl Canvas {
 }
 fn wstr(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
+}
+unsafe fn draw_text(dc: HDC, chars: &[u16], mut rect: RECT, color: u32, align: u32) {
+    if chars.is_empty() || rect.left >= rect.right || rect.top >= rect.bottom {
+        return;
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    DrawTextW(
+        dc,
+        chars.as_ptr(),
+        chars.len() as i32,
+        &mut rect,
+        align | DT_NOPREFIX,
+    );
 }
 const ONE: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 const CENTER: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
@@ -241,7 +313,7 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
             return;
         }
         if picked && PAGE.get() != Page::General {
-            a.round(1, 2, w - 2, h - 6, 8, p.active, p.line);
+            a.round(a.rr(1, 2, w - 2, h - 6), p.panel, p.active, p.line);
         }
         let title = parts.first().copied().unwrap_or("");
         let count = parts.get(1).copied().unwrap_or("");
@@ -256,23 +328,27 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         } else {
             p.muted
         };
-        a.round(11, (h - 30) / 2, 30, 30, 8, p.card, p.line);
-        a.txt(
-            "▤",
-            11,
-            (h - 30) / 2,
-            30,
-            30,
-            17,
-            false,
-            if p.high { p.text } else { p.accent },
-            CENTER,
-        );
+        let tile_y = (h - 30) / 2;
+        let on_profile_page = picked && PAGE.get() == Page::Profiles;
+        let tile = if on_profile_page && !p.high {
+            p.active
+        } else {
+            p.card
+        };
+        let icon_color = if p.high { p.text } else { p.accent };
+        let row_bg = if on_profile_page { p.active } else { p.panel };
+        a.round(a.rr(11, tile_y, 30, 30), row_bg, tile, p.line);
+        a.symbol("\u{E8FD}", a.rr(11, tile_y, 30, 30), 16, icon_color);
         let tail = if is_primary { 24 } else { 5 };
         a.txt(title, 51, 8, w - 51 - tail, 24, 14, true, fg, ONE);
         a.txt(count, 51, 31, w - 51 - tail, 23, 12, false, muted, ONE);
         if is_primary {
-            a.txt("★", w - 25, 0, 20, h, 14, true, fg, CENTER);
+            a.symbol(
+                "\u{E735}",
+                a.rr(w - 25, 0, 20, h),
+                13,
+                if p.high { fg } else { p.accent },
+            );
         }
     } else {
         a.rect(0, 0, w, h, p.base);
@@ -302,8 +378,13 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
             IntersectClipRect(a.dc, a.r.left, a.r.top, a.r.right, a.r.bottom);
         }
         if save != 0 && (top || last) {
-            let y = if top { 0 } else { -10 };
-            a.round(0, y, w, h - y + if last { 0 } else { 10 }, 9, base, p.line);
+            let join = corners::radius(a.d);
+            let r = RECT {
+                top: a.r.top - if top { 0 } else { join },
+                bottom: a.r.bottom + if last { 0 } else { join },
+                ..a.r
+            };
+            a.round(r, p.base, base, p.line);
         } else {
             a.rect(0, 0, w, h, base);
             a.rect(0, 0, 1, h, p.line);
@@ -319,8 +400,8 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         let name = parts.get(1).copied().unwrap_or("");
         let path = parts.get(2).copied().unwrap_or("");
         a.txt(rank, 9, 0, 27, h, 13, false, quiet, CENTER);
-        a.txt("⠿", 38, 0, 19, h, 14, false, quiet, CENTER);
-        a.round(77, (h - 31) / 2, 31, 31, 7, p.card, p.line);
+        a.symbol("\u{E784}", a.rr(38, 0, 19, h), 14, quiet);
+        a.round(a.rr(77, (h - 31) / 2, 31, 31), base, p.card, p.line);
         let icon = icons::row(d.itemData);
         let at = a.rr(81, (h - 22) / 2, 22, 22);
         let painted = !icon.is_null()
@@ -336,12 +417,17 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
                 DI_NORMAL,
             ) != 0;
         if !painted {
-            let mark = if path.to_ascii_lowercase().ends_with(".lnk") {
-                "↗"
+            let glyph = if path.to_ascii_lowercase().ends_with(".lnk") {
+                "\u{E8A7}"
             } else {
-                "▷"
+                "\u{ECAA}"
             };
-            a.txt(mark, 77, (h - 31) / 2, 31, 31, 18, false, p.text, CENTER);
+            a.symbol(
+                glyph,
+                a.rr(77, (h - 31) / 2, 31, 31),
+                16,
+                if p.high { p.text } else { p.accent },
+            );
         }
         let room = w - 119 - if picked { 116 } else { 0 };
         a.txt(name, 119, 9, room, 23, 13, true, fg, ONE);
@@ -391,12 +477,16 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let pressed = d.itemState & ODS_SELECTED != 0;
         let primary = matches!(id, SAVE | NEW_PROFILE | COMMIT_APP);
-        let outside = if matches!(id, 14 | GENERAL | RUN | 33 | SAVE) {
+        let outside = if matches!(id, ROW_UP | ROW_DOWN | ROW_MINUS) && p.high {
+            p.active
+        } else if matches!(
+            id,
+            ADD_PROFILE | GENERAL | RUN | 33 | SAVE | ROW_UP | ROW_DOWN | ROW_MINUS
+        ) {
             p.panel
         } else {
             p.base
         };
-        a.rect(0, 0, w, h, outside);
         let mut bg = if primary {
             p.accent
         } else if (id == GENERAL && PAGE.get() == Page::General) || id == PRIMARY {
@@ -419,38 +509,32 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             p.text
         };
         if id == STARTUP {
-            a.rect(0, 0, w, h, p.card);
-            a.rect(0, h - 1, w, 1, p.line);
-            a.toggle(w - 53, (h - 18) / 2, motion::progress(STARTUP_ON.get()));
+            a.setting_row(id);
+            a.toggle(
+                w - 53,
+                (h - 18) / 2,
+                motion::progress(STARTUP_ON.get()),
+                p.card,
+            );
             if d.itemState & ODS_FOCUS != 0 {
                 a.focus(a.rr(w - 57, (h - 26) / 2, 42, 26));
             }
             return 1;
         } else if matches!(id, THEME | PLACE_VALUE) {
-            a.rect(0, 0, w, h, p.card);
-            a.rect(0, h - 1, w, 1, p.line);
-            a.round(5, (h - 34) / 2, w - 18, 34, 7, bg, p.line);
+            a.setting_row(id);
+            a.round(a.rr(5, (h - 34) / 2, w - 18, 34), p.card, bg, p.line);
             a.txt(&t, 14, 0, w - 48, h, 12, false, foreground, ONE);
-            a.txt("⌄", w - 36, 0, 18, h, 15, false, foreground, CENTER);
+            a.symbol("\u{E70D}", a.rr(w - 36, 0, 18, h), 12, foreground);
             if d.itemState & ODS_FOCUS != 0 {
                 a.focus(a.rr(8, (h - 28) / 2, w - 24, 28));
             }
             return 1;
         } else if id == PRIMARY {
-            a.round(0, 0, w, h, 5, p.active, p.active);
-        } else if id == GENERAL && PAGE.get() != Page::General && !pressed {
-            a.rect(0, 0, w, 1, p.line);
+            a.round(a.r, outside, p.active, p.active);
         } else {
-            if matches!(id, ROW_UP | ROW_DOWN | ROW_MINUS) {
-                let row = if p.high { p.active } else { p.panel };
-                a.rect(0, 0, w, h, row);
-            }
             a.round(
-                0,
-                0,
-                w,
-                h,
-                7,
+                a.r,
+                outside,
                 bg,
                 if primary && !disabled {
                     p.accent
@@ -459,48 +543,34 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 },
             );
         }
-        let label = match id {
-            14 => "+",
-            MORE => "···",
-            GENERAL => "⚙   Общие настройки",
-            ROW_UP => "⌃",
-            ROW_DOWN => "⌄",
-            ROW_MINUS => "···",
-            ADD_CLOSE => "×",
-            _ => &t,
-        };
-        let pad = if matches!(id, PRIMARY | 21 | RUN | NEW_PROFILE | GENERAL) {
-            10
+        let foreground = if matches!(id, PRIMARY | ADD_PROFILE) && !disabled && !pressed && !p.high
+        {
+            p.accent
+        } else if id == GENERAL && PAGE.get() != Page::General && !disabled && !pressed {
+            p.muted
         } else {
-            3
+            foreground
         };
-        a.txt(
-            label,
-            pad,
-            0,
-            w - 2 * pad,
-            h,
-            if matches!(id, 14 | MORE | ROW_UP | ROW_DOWN | ROW_MINUS) {
-                17
-            } else if id == PRIMARY {
-                11
-            } else if id == ADD_CLOSE {
-                18
-            } else if id == GENERAL {
-                14
-            } else {
-                12
-            },
-            !matches!(id, PRIMARY | GENERAL | ROW_UP | ROW_DOWN | ROW_MINUS),
-            if id == PRIMARY && !disabled && !p.high {
-                p.accent
-            } else if id == GENERAL && PAGE.get() != Page::General && !disabled {
-                p.muted
-            } else {
-                foreground
-            },
-            if id == GENERAL { ONE } else { CENTER },
-        );
+        match id {
+            ADD_PROFILE => a.symbol("\u{E710}", a.r, 16, foreground),
+            MORE | ROW_MINUS => a.symbol("\u{E712}", a.r, 16, foreground),
+            ROW_UP => a.symbol("\u{E70E}", a.r, 13, foreground),
+            ROW_DOWN => a.symbol("\u{E70D}", a.r, 13, foreground),
+            ADD_CLOSE => a.symbol("\u{E711}", a.r, 13, foreground),
+            ADD_APP | NEW_PROFILE => a.symbol_label("\u{E710}", &t, id, foreground),
+            GENERAL => a.symbol_label("\u{E713}", &t, id, foreground),
+            RUN => a.symbol_label("\u{E768}", &t, id, foreground),
+            BACK_TO_LIST => a.symbol_label("\u{E72B}", &t, id, foreground),
+            PRIMARY => {
+                let star = if t == PRIMARY_LABEL {
+                    "\u{E735}"
+                } else {
+                    "\u{E734}"
+                };
+                a.symbol_label(star, &t, id, foreground);
+            }
+            _ => a.txt(&t, 3, 0, w - 6, h, 12, true, foreground, CENTER),
+        }
         if d.itemState & ODS_FOCUS != 0 {
             a.focus(a.rr(3, 3, w - 6, h - 6));
         }
@@ -513,6 +583,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     };
     a.rect(0, 0, w, h, outside);
     match id {
+        NAME_FRAME => a.round(a.r, p.base, p.card, p.accent),
         TITLE | ADD_TITLE => a.txt(
             &t,
             0,
@@ -527,7 +598,12 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         DESC | ADD_DESC | ADD_HINT => a.txt(&t, 0, 0, w, h, 13, false, p.muted, ONE),
         12 | SECTION | APPEARANCE => a.txt(&t, 0, 0, w, h, 12, true, p.quiet, ONE),
         FOOT if PAGE.get() == Page::Profiles => {
-            a.toggle(0, (h - 18) / 2, if STARTUP_ON.get() { 1.0 } else { 0.0 });
+            a.toggle(
+                0,
+                (h - 18) / 2,
+                if STARTUP_ON.get() { 1.0 } else { 0.0 },
+                p.panel,
+            );
             a.txt(&t, 43, 0, w - 43, h, 12, false, p.muted, ONE);
         }
         FOOT | NOTE => a.txt(
@@ -563,7 +639,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
         EMPTY => a.txt(&t, 0, 0, w, h, 25, true, p.text, CENTER),
         MARK => {
-            a.round(0, 0, w, h, 16, p.active, p.line);
+            a.round(a.r, p.base, p.active, p.line);
             let icon =
                 SendMessageW(GetParent(d.hwndItem), WM_GETICON, ICON_BIG as usize, 0) as HICON;
             let icon = if icon.is_null() {
@@ -584,17 +660,16 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                     DI_NORMAL,
                 );
             } else {
-                a.txt("▷", 0, 0, w, h, 30, true, p.selected_text, CENTER);
+                a.symbol("\u{E768}", a.r, 28, p.selected_text);
             }
         }
         APP_LIST_EMPTY => {
-            a.round(0, 0, w, h, 9, p.card, p.line);
+            a.round(a.r, p.base, p.card, p.line);
             a.txt(&t, 16, 6, w - 32, h - 12, 14, false, p.muted, CENTER);
         }
         GENERAL_HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
         PLACE | THEME_LABEL | AUTOSTART_LABEL => {
-            a.rect(0, 0, w, h, p.card);
-            a.rect(0, h - 1, w, 1, p.line);
+            a.setting_row(id);
             a.txt(&t, 13, 7, w - 22, 22, 14, true, p.text, ONE);
             let sub = match id {
                 PLACE => "Только в свободной области основной панели задач.",
@@ -618,7 +693,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     1
 }
 
-pub(super) unsafe fn paint_add_app(h: HWND) {
+pub(super) unsafe fn paint_add_app(h: HWND, frame: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(h, &mut ps);
     if dc.is_null() {
@@ -633,7 +708,7 @@ pub(super) unsafe fn paint_add_app(h: HWND) {
         r: client,
         p,
     };
-    a.round(0, 0, a.width(), a.height(), 12, p.base, p.line);
+    crate::native::corners::paint_background(dc, client, frame, a.d, p.base, p.line);
     for id in [PATH, APP_NAME] {
         let r = add_app::field(id);
         let border = if GetFocus() == GetDlgItem(h, id as i32) {
@@ -642,11 +717,8 @@ pub(super) unsafe fn paint_add_app(h: HWND) {
             p.line
         };
         a.round(
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            7,
+            a.rr(r.left, r.top, r.right - r.left, r.bottom - r.top),
+            p.base,
             p.card,
             border,
         );

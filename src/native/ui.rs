@@ -15,7 +15,9 @@ pub(super) use paint::draw_item;
 pub(super) const SAVE: usize = 31;
 pub(super) const RUN: usize = 32;
 const PROFILES: usize = 13;
+const ADD_PROFILE: usize = 14;
 const APPS: usize = 20;
+const ADD_APP: usize = 21;
 const NAME: usize = 17;
 const STARTUP: usize = 27;
 const THEME: usize = 28;
@@ -39,6 +41,7 @@ const ADD_TITLE: usize = 66;
 const ADD_DESC: usize = 67;
 const ADD_HINT: usize = 68;
 const ADD_CLOSE: usize = 69;
+const NAME_FRAME: usize = 70;
 const HINT: usize = 52;
 const MARK: usize = 53;
 const PRIMARY: usize = 18;
@@ -58,6 +61,8 @@ const GENERAL_HINT: usize = 60;
 const ROW_MINUS: usize = 22;
 const ROW_UP: usize = 23;
 const ROW_DOWN: usize = 24;
+const PRIMARY_LABEL: &str = "Основной профиль";
+const MAKE_PRIMARY_LABEL: &str = "Сделать основным";
 const NOTE: usize = 30;
 const LIST: u32 = WS_TABSTOP
     | WS_VSCROLL
@@ -68,20 +73,27 @@ const LIST: u32 = WS_TABSTOP
 const BTN: u32 = WS_TABSTOP | BS_OWNERDRAW as u32;
 // SS_OWNERDRAW from WinUser.h; avoid importing all Win32_System_SystemServices.
 const LABEL: u32 = 0x000D;
-const EDIT: u32 = WS_TABSTOP | ES_AUTOHSCROLL as u32 | WS_BORDER;
+const EDIT: u32 = WS_TABSTOP | ES_AUTOHSCROLL as u32;
 const CONTROLS: &[(usize, &str, &str, u32)] = &[
     (12, "STATIC", "ПРОФИЛИ", LABEL),
-    (14, "BUTTON", "+ Создать профиль", BTN),
+    (ADD_PROFILE, "BUTTON", "Создать профиль", BTN),
     (PROFILES, "LISTBOX", "Профили", LIST),
     (GENERAL, "BUTTON", "Общие настройки", BTN),
     (TITLE, "STATIC", "", LABEL),
     (DESC, "STATIC", "", LABEL),
+    // Win32 puts new siblings below existing ones. The edit stays above its frame.
     (NAME, "EDIT", "", EDIT),
-    (PRIMARY, "BUTTON", "Основной профиль", BTN),
+    (NAME_FRAME, "STATIC", "", LABEL | WS_CLIPSIBLINGS),
+    (PRIMARY, "BUTTON", PRIMARY_LABEL, BTN),
     (MORE, "BUTTON", "Действия с профилем", BTN),
     (SECTION, "STATIC", "", LABEL),
-    (21, "BUTTON", "+  Добавить приложение", BTN),
-    (APPS, "LISTBOX", "Приложения в порядке запуска", LIST),
+    (ADD_APP, "BUTTON", "Добавить приложение", BTN),
+    (
+        APPS,
+        "LISTBOX",
+        "Приложения в порядке запуска",
+        LIST | WS_CLIPSIBLINGS,
+    ),
     (
         APP_LIST_EMPTY,
         "STATIC",
@@ -94,7 +106,7 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     (HINT, "STATIC", "", LABEL),
     (MARK, "STATIC", "AppLauncher", LABEL),
     (EMPTY, "STATIC", "Профилей пока нет", LABEL),
-    (NEW_PROFILE, "BUTTON", "+  Создать профиль", BTN),
+    (NEW_PROFILE, "BUTTON", "Создать профиль", BTN),
     (
         AUTOSTART_LABEL,
         "STATIC",
@@ -113,10 +125,10 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     ),
     (THEME_LABEL, "STATIC", "Тема", LABEL),
     (THEME, "BUTTON", "Как в Windows", BTN),
-    (BACK_TO_LIST, "BUTTON", "←  К профилям", BTN),
+    (BACK_TO_LIST, "BUTTON", "К профилям", BTN),
     (FOOT, "STATIC", "", LABEL),
     (NOTE, "STATIC", "", LABEL),
-    (RUN, "BUTTON", "▷  Запустить профиль", BTN),
+    (RUN, "BUTTON", "Запустить профиль", BTN),
     (33, "BUTTON", "Отмена", BTN),
     (SAVE, "BUTTON", "Сохранить", BTN),
 ];
@@ -392,12 +404,6 @@ impl State {
         for (id, ht) in [(PROFILES, 65), (APPS, 59)] {
             self.list(id, LB_SETITEMHEIGHT, 0, (ht * d / 96) as isize);
         }
-        self.list(
-            NAME,
-            EM_SETMARGINS,
-            3,
-            (((9 * d / 96) << 16) | (9 * d / 96)) as isize,
-        );
         if !self.font.is_null() {
             DeleteObject(self.font);
         }
@@ -420,12 +426,12 @@ impl State {
                 Theme::Light => false,
             };
         paint::set_palette(dark, high);
+        add_app::refresh_theme();
         motion::sync_windows_preferences(high);
         let palette = paint::pal();
         // Keep Windows snap, title controls and keyboard system menu, but
         // continue the approved panel palette through the native caption.
-        let corner = if high { 1u32 } else { 2u32 };
-        DwmSetWindowAttribute(self.host, 33, (&corner as *const u32).cast(), 4);
+        super::corners::native(self.host, high);
         for (attr, color) in [(34, palette.line), (35, palette.panel), (36, palette.text)] {
             let v = if high { u32::MAX } else { color };
             DwmSetWindowAttribute(self.host, attr, (&v as *const u32).cast(), 4);
@@ -465,12 +471,14 @@ impl State {
         let mut shown = Vec::with_capacity(CONTROLS.len());
         let mut pos = |id, x: i32, y: i32, w: i32, h: i32| {
             let ctl = self.ctl(id);
+            let left = x * d / 96;
+            let top = y * d / 96;
             MoveWindow(
                 ctl,
-                x * d / 96,
-                y * d / 96,
-                w.max(1) * d / 96,
-                h.max(1) * d / 96,
+                left,
+                top,
+                ((x + w) * d / 96 - left).max(1),
+                ((y + h) * d / 96 - top).max(1),
                 0,
             );
             if IsWindowVisible(ctl) == 0 {
@@ -479,7 +487,7 @@ impl State {
             shown.push(id);
         };
         pos(12, 24, 22, side - 80, 29);
-        pos(14, side - 44, 22, 29, 29);
+        pos(ADD_PROFILE, side - 44, 22, 29, 29);
         pos(PROFILES, 15, 67, side - 30, foot - 132);
         pos(GENERAL, 15, foot - 46, side - 30, 35);
         let n = self
@@ -494,18 +502,18 @@ impl State {
             // These are DIPs; they scale with the drawing font.
             let badge = 159;
             let add = 191;
-            pos(
-                if rename { NAME } else { TITLE },
-                x,
-                20,
-                area - badge - 47,
-                41,
-            );
+            let title_width = area - badge - 47;
+            if rename {
+                pos(NAME_FRAME, x, 20, title_width, 41);
+                pos(NAME, x + 10, 31, title_width - 20, 20);
+            } else {
+                pos(TITLE, x, 20, title_width, 41);
+            }
             pos(PRIMARY, width - 27 - badge - 39, 27, badge, 24);
             pos(MORE, width - 56, 24, 29, 29);
             pos(DESC, x, 63, area, 24);
             pos(SECTION, x, 106, area - add - 12, 34);
-            pos(21, width - 27 - add, 106, add, 34);
+            pos(ADD_APP, width - 27 - add, 106, add, 34);
             if n == 0 {
                 pos(APP_LIST_EMPTY, x, 150, area, 74);
             } else {
@@ -535,7 +543,7 @@ impl State {
             pos(DESC, x, 69, area, 24);
             pos(SECTION, x, 106, area, 24);
             pos(AUTOSTART_LABEL, x, 142, area - 98, 68);
-            pos(STARTUP, width - 122, 142, 98, 68);
+            pos(STARTUP, width - 125, 142, 98, 68);
             pos(PLACE, x, 210, area - 172, 65);
             pos(PLACE_VALUE, width - 199, 210, 172, 65);
             pos(APPEARANCE, x, 289, area, 26);
@@ -686,7 +694,7 @@ impl State {
                         p.name.as_str(),
                         "Приложения запускаются сверху вниз, без пауз.",
                         format!("ПОРЯДОК ЗАПУСКА  /  {}", p.apps.len()),
-                        "Перетащите строку за ⠿ или используйте стрелки.",
+                        "Перетащите строку за ручку или используйте стрелки.",
                     )
                 } else if !editable {
                     (
@@ -723,9 +731,9 @@ impl State {
             (
                 PRIMARY,
                 if p.is_some_and(|p| Some(p.id) == self.draft.primary) {
-                    "★   Основной профиль"
+                    PRIMARY_LABEL
                 } else {
-                    "☆   Сделать основным"
+                    MAKE_PRIMARY_LABEL
                 },
             ),
             (
@@ -769,9 +777,9 @@ impl State {
             self.label(NOTE, &format!("Исходный файл не изменён: {err}"));
         }
         for id in [
-            14,
+            ADD_PROFILE,
             NEW_PROFILE,
-            21,
+            ADD_APP,
             STARTUP,
             PLACE_VALUE,
             THEME,
@@ -944,7 +952,7 @@ impl State {
                 self.update_page();
                 self.layout();
             }
-            14 | NEW_PROFILE => {
+            ADD_PROFILE | NEW_PROFILE => {
                 if self.draft.profiles.len() >= 128 {
                     error(self.host, "Достигнут предел профилей.");
                     return;
@@ -1008,7 +1016,7 @@ impl State {
                     self.refresh();
                 }
             }
-            21 => {
+            ADD_APP => {
                 PostMessageW(self.host, ADD_APPLICATION, 0, 0);
             }
             ROW_MINUS if event != 2 => {
