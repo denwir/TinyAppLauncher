@@ -524,17 +524,29 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     if !(72..=480).contains(&dpi) {
         return None;
     }
-    let sz = (34 * dpi + 48) / 96;
+    let compact = (34 * dpi + 48) / 96;
+    let inset_y = (4 * dpi + 48) / 96;
+    let size = (panel.bottom - panel.top - 2 * inset_y).clamp(compact, 256);
     let pad = slot_padding(dpi);
-    let slot = match native_slot(
-        shell,
-        panel,
-        group,
-        tray,
-        (sz, pad),
-        &mut occupied,
-        placement,
-    ) {
+    let mut find_slot = |size| {
+        native_slot(
+            shell,
+            panel,
+            group,
+            tray,
+            (size, pad),
+            &mut occupied,
+            placement,
+        )
+    };
+    // Narrow gaps and resize borders can leave room only for the compact square.
+    let slot = match find_slot(size).or_else(|why| {
+        if size > compact {
+            find_slot(compact)
+        } else {
+            Err(why)
+        }
+    }) {
         Ok(slot) => slot,
         Err(why) => {
             *reason = why;

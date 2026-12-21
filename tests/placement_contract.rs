@@ -83,6 +83,26 @@ fn taskbar_slot_is_vertically_centered_with_clearance_on_both_sides() {
 }
 
 #[test]
+fn larger_square_checks_its_added_width_and_height() {
+    let panel = rect(0, 100, 1000, 148);
+    let group = rect(390, 100, 510, 148);
+    let tray = rect(850, 100, 1000, 148);
+    let placement = WidgetPlacement::NextToIcons;
+    let find = |occupied: &[Rect], size| {
+        verified_widget_slot(panel, group, tray, occupied, size, 6, placement)
+    };
+
+    assert_eq!(find(&[], 40), Some(rect(516, 104, 556, 144)));
+    let overlap = rect(556, 104, 557, 105);
+    assert_eq!(find(&[overlap], 40), Some(rect(563, 104, 603, 144)));
+    assert_eq!(find(&[overlap], 34), Some(rect(516, 107, 550, 141)));
+
+    let border = rect(0, 0, 1000, 109);
+    assert_eq!(find(&[border], 40), None);
+    assert_eq!(find(&[border], 34), Some(rect(516, 109, 550, 143)));
+}
+
+#[test]
 fn taskbar_slot_can_fit_below_a_maximized_windows_input_border() {
     let panel = rect(0, 1392, 3440, 1440);
     let group = rect(1280, 1392, 2160, 1440);

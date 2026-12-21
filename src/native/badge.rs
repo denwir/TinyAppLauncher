@@ -12,120 +12,96 @@ pub(super) unsafe fn hover(hwnd: HWND, hovered: bool) {
     }
 }
 
-pub(super) unsafe fn pixels(hwnd: HWND, (x, y, width, height): Slot, hovered: bool) -> bool {
+pub(super) unsafe fn pixels(hwnd: HWND, slot: Slot, hovered: bool) -> bool {
+    let (_, _, width, height) = slot;
     if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
         return false;
     }
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        ..Default::default()
+    let dpi = match GetDpiForWindow(hwnd) {
+        0 => 96,
+        dpi => dpi as i32,
     };
-    let dc = CreateCompatibleDC(null_mut());
-    if dc.is_null() {
+    let n = ((25 * dpi + 48) / 96).clamp(1, width.min(height));
+    let image = icon(n);
+    if image.is_null() {
         return false;
     }
-    let mut bits = null_mut();
-    let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if dib.is_null() || bits.is_null() {
-        if !dib.is_null() {
-            DeleteObject(dib);
+    let updated = layered::update(hwnd, slot, |dc, bits| {
+        let pixel_count = (width * height) as usize;
+        bits.write_bytes(0, pixel_count);
+        let drawn = DrawIconEx(
+            dc,
+            (width - n) / 2,
+            (height - n) / 2,
+            image,
+            n,
+            n,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        ) != 0;
+        // GDI may buffer drawing; synchronize before reading the DIB.
+        GdiFlush();
+        let rgba = std::slice::from_raw_parts_mut(bits, pixel_count);
+        if !drawn || !rgba.iter().any(|pixel| pixel[3] != 0) {
+            return false;
         }
-        DeleteDC(dc);
-        return false;
-    }
-
-    let prior = SelectObject(dc, dib);
-    let mut updated = false;
-    if !prior.is_null() && prior as isize != -1 {
-        let n = (width.min(height) * 2 / 3).max(1);
-        let image = icon(n);
-        if !image.is_null() {
-            let pixel_count = (width * height) as usize;
-            bits.cast::<[u8; 4]>().write_bytes(0, pixel_count);
-            let drawn = DrawIconEx(
-                dc,
-                (width - n) / 2,
-                (height - n) / 2,
-                image,
-                n,
-                n,
-                0,
-                null_mut(),
-                DI_NORMAL,
-            ) != 0;
-            // GDI may buffer drawing; synchronize before reading the DIB.
-            GdiFlush();
-            let rgba = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), pixel_count);
-            if drawn && rgba.iter().any(|pixel| pixel[3] != 0) {
-                let high = hovered && surface::contrast();
-                let accent = if high {
-                    GetSysColor(COLOR_HIGHLIGHT)
-                } else {
-                    RGB_MINT
-                };
-                let radius = (width.min(height) * 7 / 34).max(1);
-                for (i, pixel) in rgba.iter_mut().enumerate() {
-                    if pixel[3] == 0 {
-                        // Windows hit-tests the alpha of a layered window. Keep the
-                        // verified square reachable for hover/RMB without an opaque tile.
-                        *pixel = [0, 0, 0, 1];
-                        if hovered {
-                            let px = i as i32 % width;
-                            let py = i as i32 / width;
-                            let edge = px.min(width - 1 - px).min(py.min(height - 1 - py));
-                            let dx = (radius - px.min(width - 1 - px)).max(0);
-                            let dy = (radius - py.min(height - 1 - py)).max(0);
-                            let d = dx * dx + dy * dy;
-                            if d < radius * radius {
-                                let border = edge < 1 || d >= (radius - 1) * (radius - 1);
-                                let alpha: u32 = if high {
-                                    255
-                                } else if border {
-                                    148
-                                } else {
-                                    42
-                                };
-                                let channel =
-                                    |shift: u32| (((accent >> shift) & 0xff) * alpha / 255) as u8;
-                                *pixel = [channel(16), channel(8), channel(0), alpha as u8];
-                            }
-                        }
-                    }
-                }
-                updated = UpdateLayeredWindow(
-                    hwnd,
-                    null_mut(),
-                    &POINT { x, y },
-                    &SIZE {
-                        cx: width,
-                        cy: height,
-                    },
-                    dc,
-                    &POINT::default(),
-                    0,
-                    &BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 255,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    },
-                    ULW_ALPHA,
-                ) != 0;
+        let high = hovered && surface::contrast();
+        let accent = if high {
+            GetSysColor(COLOR_HIGHLIGHT)
+        } else {
+            RGB_MINT
+        };
+        let radius = corners::radius(dpi).clamp(1, (width.min(height) / 2).max(1));
+        for (i, pixel) in rgba.iter_mut().enumerate() {
+            let x = i as i32 % width;
+            let y = i as i32 / width;
+            let (outer, inside) =
+                corners::coverage(x.min(width - 1 - x), y.min(height - 1 - y), radius);
+            if outer == 0 {
+                continue;
             }
-            DestroyIcon(image);
+            let weighted = if high {
+                255 * outer
+            } else if hovered {
+                148 * (outer - inside) + 42 * inside
+            } else {
+                // Keep the same rounded hit area before and during hover.
+                corners::FULL_COVERAGE
+            };
+            let alpha = (weighted + corners::FULL_COVERAGE / 2) / corners::FULL_COVERAGE;
+            blend_behind_icon(pixel, accent, (alpha as u8).max(1));
         }
-        SelectObject(dc, prior);
-    }
-    DeleteObject(dib);
-    DeleteDC(dc);
+        true
+    });
+    DestroyIcon(image);
     updated
 }
 const RGB_MINT: u32 = 0x00d4ea83;
+
+fn blend_behind_icon(pixel: &mut [u8; 4], color: u32, alpha: u8) {
+    // Both layers use premultiplied BGRA. Include the plate even at the
+    // translucent edges of the icon so the taskbar cannot show through there.
+    let remaining = u32::from(255 - pixel[3]) * u32::from(alpha);
+    for (channel, shift) in pixel[..3].iter_mut().zip([16, 8, 0]) {
+        let value = (color >> shift) & 0xff;
+        *channel = channel.saturating_add(((value * remaining + 32_512) / 65_025) as u8);
+    }
+    pixel[3] = pixel[3].saturating_add(((remaining + 127) / 255) as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_fill_blends_through_the_translucent_icon_edge() {
+        let mut edge = [20, 15, 10, 64];
+        blend_behind_icon(&mut edge, RGB_MINT, 42);
+        assert_eq!(edge, [46, 44, 26, 95]);
+
+        let mut opaque = [38, 29, 20, 255];
+        blend_behind_icon(&mut opaque, RGB_MINT, 42);
+        assert_eq!(opaque, [38, 29, 20, 255]);
+    }
+}

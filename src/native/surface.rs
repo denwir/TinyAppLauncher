@@ -31,11 +31,13 @@ impl Row {
 }
 struct Submenu {
     hwnd: HWND,
+    frame: HWND,
     trigger: HWND,
     rows: [Row; 4],
 }
 struct Fly {
     hwnd: HWND,
+    frame: HWND,
     badge: HWND,
     rows: Vec<Row>,
     start: usize,
@@ -183,30 +185,6 @@ unsafe fn colors(theme: Theme, menu: bool) -> Colors {
     }
     palette
 }
-unsafe fn rounded(dc: HDC, r: RECT, diameter: i32, color: u32, stroke: Option<u32>) {
-    let b = CreateSolidBrush(color);
-    let p = stroke.map(|c| CreatePen(PS_SOLID, 1, c));
-    if b.is_null() || p.is_some_and(|p| p.is_null()) {
-        if !b.is_null() {
-            DeleteObject(b);
-        }
-        fill(dc, &r, color);
-        return;
-    }
-    let last_p = SelectObject(
-        dc,
-        p.map(|p| p as HGDIOBJ)
-            .unwrap_or_else(|| GetStockObject(NULL_PEN)),
-    );
-    let last_b = SelectObject(dc, b);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
-    SelectObject(dc, last_b);
-    SelectObject(dc, last_p);
-    DeleteObject(b);
-    if let Some(p) = p {
-        DeleteObject(p);
-    }
-}
 unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let brush = CreateSolidBrush(color);
     if !brush.is_null() {
@@ -214,6 +192,7 @@ unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
         DeleteObject(brush);
     }
 }
+
 unsafe fn label(dc: HDC, text: &str, mut rect: RECT, font: HFONT, color: u32, flags: u32) {
     let old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
@@ -226,24 +205,6 @@ unsafe fn label(dc: HDC, text: &str, mut rect: RECT, font: HFONT, color: u32, fl
         flags | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
     SelectObject(dc, old);
-}
-unsafe fn font(face: &str, size: i32, weight: i32, dpi: i32) -> HFONT {
-    CreateFontW(
-        -px(size, dpi),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        w(face).as_ptr(),
-    )
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -309,7 +270,11 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
 fn placement_rows(selected: WidgetPlacement) -> [Row; 4] {
     ui::PLACEMENTS.map(|(placement, name)| Row {
         name: name.into(),
-        icon: "",
+        icon: if placement == selected {
+            "\u{E73E}"
+        } else {
+            ""
+        },
         marker: (placement == selected).then_some("Выбрано"),
         action: Action::Placement(placement),
     })
@@ -425,7 +390,7 @@ unsafe fn close_submenu() {
 }
 
 unsafe fn open_submenu(trigger: HWND) {
-    let Some((parent, dpi, font, placement)) = FLY.with(|v| {
+    let Some((parent, dpi, font, placement, colors)) = FLY.with(|v| {
         let state = v.borrow();
         let f = state.as_ref()?;
         (f.page == Page::Context
@@ -436,7 +401,7 @@ unsafe fn open_submenu(trigger: HWND) {
             && f.recheck_deadline.is_none()
             && row_for_id(f, GetDlgCtrlID(trigger) as usize)
                 .is_some_and(|r| matches!(r.action, Action::PlacementMenu)))
-        .then_some((f.hwnd, f.dpi, f.font, f.placement))
+        .then_some((f.hwnd, f.dpi, f.font, f.placement, f.colors))
     }) else {
         return;
     };
@@ -491,11 +456,7 @@ unsafe fn open_submenu(trigger: HWND) {
     if h.is_null() {
         return;
     }
-    let corner = px(16, dpi);
-    let region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
-    if !region.is_null() && SetWindowRgn(h, region, 0) == 0 {
-        DeleteObject(region);
-    }
+    let frame = corners::attach(h, dpi, colors.bg, colors.border);
     for (i, row) in rows.iter().enumerate() {
         let top = inset + i as i32 * row_height;
         if add_button(
@@ -521,12 +482,16 @@ unsafe fn open_submenu(trigger: HWND) {
         if let Some(f) = v.borrow_mut().as_mut() {
             f.submenu = Some(Submenu {
                 hwnd: h,
+                frame,
                 trigger,
                 rows,
             });
         }
     });
     ShowWindow(h, SW_SHOWNOACTIVATE);
+    if !frame.is_null() {
+        ShowWindow(frame, SW_SHOWNOACTIVATE);
+    }
     InvalidateRect(trigger, null(), 0);
 }
 
@@ -798,25 +763,23 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     if h.is_null() {
         return;
     }
-    let corner = u(if menu { 16 } else { 24 });
-    let region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
-    if !region.is_null() && SetWindowRgn(h, region, 0) == 0 {
-        DeleteObject(region);
-    }
+    let colors = colors(c.theme, menu);
+    let frame = corners::attach(h, dpi, colors.bg, colors.border);
     let fg = if menu {
-        font("Segoe UI Variable Text", 12, FW_NORMAL as i32, dpi)
+        typography::font("Segoe UI Variable Text", 12, FW_NORMAL as i32, dpi)
     } else {
-        font("Segoe UI", 14, FW_NORMAL as i32, dpi)
+        typography::font(typography::TEXT, 14, FW_NORMAL as i32, dpi)
     };
-    let header = font("Segoe UI", 11, FW_BOLD as i32, dpi);
+    let header = typography::font(typography::TEXT, 11, FW_BOLD as i32, dpi);
     let symbols = if menu {
-        font("Segoe Fluent Icons", 14, FW_NORMAL as i32, dpi)
+        typography::font(typography::SYMBOLS, 14, FW_NORMAL as i32, dpi)
     } else {
-        font("Segoe MDL2 Assets", 16, FW_NORMAL as i32, dpi)
+        typography::font(typography::SYMBOLS, 16, FW_NORMAL as i32, dpi)
     };
     FLY.with(|v| {
         *v.borrow_mut() = Some(Fly {
             hwnd: h,
+            frame,
             badge,
             rows,
             start: 0,
@@ -833,7 +796,7 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
             dpi,
             font: fg,
             header_font: header,
-            colors: colors(c.theme, menu),
+            colors,
             symbols,
             children: vec![],
             separator,
@@ -854,6 +817,9 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
         return;
     }
     ShowWindow(h, SW_SHOWNOACTIVATE);
+    if !frame.is_null() {
+        ShowWindow(frame, SW_SHOWNOACTIVATE);
+    }
     if menu && SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
         FLY.with(|v| {
             if let Some(f) = v.borrow_mut().as_mut() {
@@ -1084,15 +1050,13 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
             FLY.with(|v| {
                 if let Some(f) = v.borrow().as_ref() {
                     let u = |n| px(n, f.dpi);
-                    fill(dc, &r, f.colors.bg);
                     let menu = f.page.is_menu();
-                    rounded(
-                        dc,
-                        r,
-                        u(if menu { 16 } else { 24 }),
-                        f.colors.bg,
-                        Some(f.colors.border),
-                    );
+                    let frame = f
+                        .submenu
+                        .as_ref()
+                        .filter(|s| s.hwnd == h)
+                        .map_or(f.frame, |s| s.frame);
+                    corners::paint_background(dc, r, frame, f.dpi, f.colors.bg, f.colors.border);
                     if let Some(top) = f.separator.filter(|_| h == f.hwnd) {
                         let line = RECT {
                             left: u(12),
@@ -1140,11 +1104,15 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let row = row_for_id(f, id);
                     let marker = row.and_then(|r| r.marker);
                     let expanded = f.submenu.as_ref().is_some_and(|s| s.trigger == d.hwndItem);
-                    let active = hot || focus || pressed || expanded || (!menu && marker.is_some());
+                    let active = hot || focus || pressed || expanded;
                     fill(d.hDC, &r, p.bg);
                     if active {
-                        let border = (menu && (pressed || focus)).then_some(p.accent);
-                        rounded(d.hDC, r, u(if menu { 8 } else { 12 }), p.active, border);
+                        let border = if menu && (pressed || focus) {
+                            p.accent
+                        } else {
+                            p.active
+                        };
+                        corners::control(d.hDC, r, f.dpi, p.bg, p.active, border);
                     }
                     let (name, ico) =
                         row.map(|r| (r.name.as_str(), r.icon))
@@ -1156,8 +1124,6 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let trailing = if row.is_some_and(|r| matches!(r.action, Action::PlacementMenu))
                     {
                         "\u{E76C}"
-                    } else if menu && marker.is_some() {
-                        "\u{E73E}"
                     } else {
                         ""
                     };
@@ -1174,7 +1140,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             f.symbols,
                             if active {
                                 p.selected
-                            } else if menu {
+                            } else if menu && marker.is_none() {
                                 p.text
                             } else {
                                 p.accent
@@ -1211,14 +1177,10 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                                 ..r
                             },
                             f.symbols,
-                            if marker.is_some() && !active {
-                                p.accent
-                            } else {
-                                p.selected
-                            },
+                            p.selected,
                             DT_CENTER,
                         );
-                    } else if let Some(marker) = marker {
+                    } else if let Some(marker) = marker.filter(|_| !menu) {
                         label(
                             d.hDC,
                             marker,
@@ -1228,7 +1190,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                                 ..r
                             },
                             f.header_font,
-                            p.selected,
+                            if active { p.selected } else { p.muted },
                             DT_RIGHT,
                         );
                     }

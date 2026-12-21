@@ -1,6 +1,6 @@
 //! Modeless native About window. Static text and the real push button retain
 //! stock Windows accessibility semantics; only their chrome is styled.
-use super::{icon, w, Theme};
+use super::{icon, typography, w, Theme};
 use std::{
     cell::Cell,
     mem::size_of,
@@ -30,7 +30,7 @@ const TITLE: i32 = 202;
 const SUBTITLE: i32 = 203;
 const RELEASE: i32 = 204;
 const BODY: i32 = 205;
-const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_CLIPCHILDREN;
 const EX_STYLE: u32 = WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
 const CLIENT_WIDTH: i32 = 432;
 const CLIENT_HEIGHT: i32 = 246;
@@ -147,40 +147,16 @@ unsafe fn palette(theme: Theme) -> Palette {
 
 unsafe fn native_frame(h: HWND, p: Palette) {
     let dark = i32::from(p.dark);
-    // The DWM caption and native Close button stay available to keyboard and Narrator.
+    // Keep the DWM caption. Closing uses the accessible button in the window body.
     DwmSetWindowAttribute(
         h,
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
         (&dark as *const i32).cast(),
         size_of::<i32>() as u32,
     );
-    let round = DWMWCP_ROUND;
-    DwmSetWindowAttribute(
-        h,
-        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-        (&round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-    );
+    super::corners::native(h, super::surface::contrast());
 }
 
-unsafe fn make_font(logical: i32, weight: i32, d: i32) -> HFONT {
-    CreateFontW(
-        -scale(logical, d),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        w("Segoe UI").as_ptr(),
-    )
-}
 fn font_or_default(f: HFONT) -> HFONT {
     if f.is_null() {
         unsafe { GetStockObject(DEFAULT_GUI_FONT) as HFONT }
@@ -201,9 +177,9 @@ unsafe fn discard_resources(fonts: [HFONT; 3], image: HICON) {
 unsafe fn replace_resources(mut current: About) {
     let old = (current.fonts, current.image);
     current.fonts = [
-        make_font(25, FW_SEMIBOLD as i32, current.dpi),
-        make_font(14, FW_NORMAL as i32, current.dpi),
-        make_font(14, FW_SEMIBOLD as i32, current.dpi),
+        typography::font(typography::TEXT, 25, FW_SEMIBOLD as i32, current.dpi),
+        typography::font(typography::TEXT, 14, FW_NORMAL as i32, current.dpi),
+        typography::font(typography::TEXT, 14, FW_SEMIBOLD as i32, current.dpi),
     ];
     current.image = icon(scale(52, current.dpi));
     WINDOW.set(Some(current));
@@ -439,15 +415,6 @@ unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &rect, GetStockObject(DC_BRUSH) as HBRUSH);
 }
-unsafe fn rounded(dc: HDC, r: RECT, radius: i32, bg: u32, line: u32) {
-    let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    let pen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, bg);
-    SetDCPenColor(dc, line);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(dc, pen);
-    SelectObject(dc, brush);
-}
 unsafe fn paint(h: HWND, a: About) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(h, &mut ps);
@@ -462,7 +429,7 @@ unsafe fn paint(h: HWND, a: About) {
         right: r.right - s(24),
         bottom: s(188),
     };
-    rounded(dc, info, s(14), p.panel, p.line);
+    super::corners::control(dc, info, a.dpi, p.base, p.panel, p.line);
     let footer = r.bottom - s(57);
     fill(dc, RECT { top: footer, ..r }, p.panel);
     fill(
@@ -499,7 +466,7 @@ unsafe fn draw_button(a: About, d: &DRAWITEMSTRUCT) {
     } else {
         p.accent
     };
-    rounded(dc, r, scale(10, a.dpi), bg, bg);
+    super::corners::control(dc, r, a.dpi, p.panel, bg, bg);
     let font = SelectObject(dc, font_or_default(a.fonts[2]));
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, p.ink);
