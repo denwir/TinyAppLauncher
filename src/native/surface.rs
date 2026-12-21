@@ -257,10 +257,10 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
         .map(|p| {
             r(
                 &p.name,
-                if c.primary == Some(p.id) {
-                    "\u{E735}"
-                } else {
-                    "\u{E768}"
+                match p.icon {
+                    ProfileIcon::Default if c.primary == Some(p.id) => "\u{E735}",
+                    ProfileIcon::Default => "\u{E768}",
+                    icon => profile_icons::glyph(icon),
                 },
                 Action::Profile(p.id),
             )
@@ -1251,5 +1251,38 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_profile_icon_keeps_the_primary_marker_and_default_fallback() {
+        let config = Config {
+            primary: Some(1),
+            profiles: vec![
+                Profile {
+                    id: 1,
+                    name: "Работа".into(),
+                    apps: vec![],
+                    icon: ProfileIcon::Code,
+                },
+                Profile {
+                    id: 2,
+                    name: "Игры".into(),
+                    apps: vec![],
+                    icon: ProfileIcon::Default,
+                },
+            ],
+            ..Config::default()
+        };
+        let rows = make_rows(&config, Page::Profiles);
+        assert_eq!(rows[0].icon, profile_icons::glyph(ProfileIcon::Code));
+        assert_eq!(rows[0].marker, Some("Основной"));
+        assert!(matches!(rows[0].action, Action::Profile(1)));
+        assert_eq!(rows[1].icon, "\u{E768}");
+        assert_eq!(rows[1].marker, None);
     }
 }

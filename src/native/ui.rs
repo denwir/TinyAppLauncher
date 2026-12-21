@@ -9,6 +9,9 @@ pub(super) mod add_app;
 mod icons;
 #[path = "ui_motion.rs"]
 mod motion;
+pub(super) use motion::clear_sidebar;
+#[path = "ui_menu.rs"]
+pub(super) mod menu;
 #[path = "ui_paint.rs"]
 mod paint;
 pub(super) use paint::draw_item;
@@ -46,6 +49,7 @@ const HINT: usize = 52;
 const MARK: usize = 53;
 const PRIMARY: usize = 18;
 const MORE: usize = 54;
+const PROFILE_ICON: usize = 71;
 const BACK_TO_LIST: usize = 55;
 const FOOT: usize = 56;
 const APP_LIST_EMPTY: usize = 57;
@@ -84,6 +88,7 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     // Win32 puts new siblings below existing ones. The edit stays above its frame.
     (NAME, "EDIT", "", EDIT),
     (NAME_FRAME, "STATIC", "", LABEL | WS_CLIPSIBLINGS),
+    (PROFILE_ICON, "BUTTON", "Иконка профиля", BTN),
     (PRIMARY, "BUTTON", PRIMARY_LABEL, BTN),
     (MORE, "BUTTON", "Действия с профилем", BTN),
     (SECTION, "STATIC", "", LABEL),
@@ -140,6 +145,7 @@ enum Page {
 }
 thread_local! {
     static PAGE:Cell<Page>=const{Cell::new(Page::Profiles)};
+    static CURRENT_PROFILE_ICON:Cell<ProfileIcon>=const{Cell::new(ProfileIcon::Default)};
     static STARTUP_ON:Cell<bool>=const{Cell::new(false)};
     static RENAMING:Cell<bool>=const{Cell::new(false)};
 }
@@ -389,6 +395,7 @@ impl State {
         windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
         icons::attach(self.host);
         motion::attach(self.ctl(STARTUP));
+        motion::attach_sidebar(self.ctl(PROFILES), self.ctl(GENERAL));
         self.set_font();
         self.apply_theme();
     }
@@ -502,13 +509,14 @@ impl State {
             // These are DIPs; they scale with the drawing font.
             let badge = 159;
             let add = 191;
-            let title_width = area - badge - 47;
+            let title_width = area - badge - 87;
             if rename {
                 pos(NAME_FRAME, x, 20, title_width, 41);
                 pos(NAME, x + 10, 31, title_width - 20, 20);
             } else {
                 pos(TITLE, x, 20, title_width, 41);
             }
+            pos(PROFILE_ICON, x + title_width + 5, 24, 32, 32);
             pos(PRIMARY, width - 27 - badge - 39, 27, badge, 24);
             pos(MORE, width - 56, 24, 29, 29);
             pos(DESC, x, 63, area, 24);
@@ -631,7 +639,15 @@ impl State {
                     ""
                 }
             );
-            self.list(PROFILES, LB_ADDSTRING, 0, w(&a).as_ptr() as isize);
+            let item = self.list(PROFILES, LB_ADDSTRING, 0, w(&a).as_ptr() as isize);
+            if item >= 0 {
+                self.list(
+                    PROFILES,
+                    LB_SETITEMDATA,
+                    item as usize,
+                    profile_icons::index(p.icon) as isize,
+                );
+            }
         }
         if !self.draft.profiles.is_empty() {
             self.list(PROFILES, LB_SETTOPINDEX, top as usize, 0);
@@ -681,6 +697,7 @@ impl State {
         let page = PAGE.get();
         let editable = self.load_error.is_none();
         STARTUP_ON.set(self.draft.startup);
+        CURRENT_PROFILE_ICON.set(p.map_or(ProfileIcon::Default, |p| p.icon));
         let (title, desc, section, hint) = match page {
             Page::General => (
                 "Общие настройки",
@@ -715,6 +732,13 @@ impl State {
         };
         for (id, txt) in [
             (TITLE, title),
+            (
+                PROFILE_ICON,
+                &format!(
+                    "Иконка профиля — {}",
+                    profile_icons::CHOICES[profile_icons::index(CURRENT_PROFILE_ICON.get())].1,
+                ),
+            ),
             (DESC, desc),
             (SECTION, &section),
             (HINT, hint),
@@ -785,6 +809,7 @@ impl State {
             THEME,
             SAVE,
             MORE,
+            PROFILE_ICON,
             PRIMARY,
         ] {
             EnableWindow(self.ctl(id), editable as i32);
@@ -965,6 +990,7 @@ impl State {
                     id,
                     name: format!("Профиль {id}"),
                     apps: vec![],
+                    icon: ProfileIcon::Default,
                 });
                 self.sel = self.draft.profiles.len() - 1;
                 if self.draft.primary.is_none() {
@@ -976,18 +1002,51 @@ impl State {
                 self.refresh();
                 self.rename();
             }
+            PROFILE_ICON => {
+                let Some(profile) = self.draft.profiles.get(self.sel) else {
+                    return;
+                };
+                let items = profile_icons::CHOICES.map(|(icon, name, glyph)| menu::Item {
+                    id: profile_icons::index(icon) + 1,
+                    label: name,
+                    glyph,
+                    checked: icon == profile.icon,
+                    enabled: true,
+                });
+                let selected = menu::track(self.host, self.ctl(PROFILE_ICON), &items);
+                if let Some((icon, ..)) = selected
+                    .checked_sub(1)
+                    .and_then(|i| profile_icons::CHOICES.get(i))
+                {
+                    self.draft.profiles[self.sel].icon = *icon;
+                    let list = self.ctl(PROFILES);
+                    self.list(
+                        PROFILES,
+                        LB_SETITEMDATA,
+                        self.sel,
+                        profile_icons::index(*icon) as isize,
+                    );
+                    InvalidateRect(list, null(), 0);
+                    self.update_page();
+                    InvalidateRect(self.ctl(PROFILE_ICON), null(), 0);
+                }
+            }
             MORE => {
                 let nonprimary = self
                     .draft
                     .profiles
                     .get(self.sel)
                     .is_some_and(|p| Some(p.id) != self.draft.primary);
-                match self.actions_menu(
-                    MORE,
+                match menu::track(
+                    self.host,
+                    self.ctl(MORE),
                     &[
-                        (60, "Переименовать", true),
-                        (PRIMARY, "Сделать основным", nonprimary),
-                        (15, "Удалить профиль", true),
+                        menu::Item::new(60, "Переименовать"),
+                        menu::Item {
+                            enabled: nonprimary,
+                            ..menu::Item::new(PRIMARY, "Сделать основным")
+                        },
+                        menu::Item::new(15, "Удалить профиль"),
                     ],
                 ) {
                     60 => self.rename(),
@@ -1066,10 +1125,11 @@ impl State {
                 self.layout();
             }
             PLACE_VALUE => {
-                let items = std::array::from_fn::<_, { PLACEMENTS.len() }, _>(|i| {
-                    (64 + i, PLACEMENTS[i].1, true)
+                let items = std::array::from_fn::<_, { PLACEMENTS.len() }, _>(|i| menu::Item {
+                    checked: self.draft.widget_placement == PLACEMENTS[i].0,
+                    ..menu::Item::new(64 + i, PLACEMENTS[i].1)
                 });
-                let selected = self.actions_menu(PLACE_VALUE, &items);
+                let selected = menu::track(self.host, self.ctl(PLACE_VALUE), &items);
                 if let Some((position, _)) =
                     selected.checked_sub(64).and_then(|i| PLACEMENTS.get(i))
                 {
@@ -1080,22 +1140,20 @@ impl State {
                 }
             }
             THEME => {
-                let selected = self.actions_menu(
-                    THEME,
-                    &[
-                        (61, "Как в Windows", true),
-                        (62, "Тёмная", true),
-                        (63, "Светлая", true),
-                    ],
-                );
-                if selected == 0 {
+                let themes = [
+                    (Theme::System, "Как в Windows"),
+                    (Theme::Dark, "Тёмная"),
+                    (Theme::Light, "Светлая"),
+                ];
+                let items = std::array::from_fn::<_, 3, _>(|i| menu::Item {
+                    checked: self.draft.theme == themes[i].0,
+                    ..menu::Item::new(61 + i, themes[i].1)
+                });
+                let selected = menu::track(self.host, self.ctl(THEME), &items);
+                let Some((theme, _)) = selected.checked_sub(61).and_then(|i| themes.get(i)) else {
                     return;
-                }
-                self.draft.theme = match selected {
-                    62 => Theme::Dark,
-                    63 => Theme::Light,
-                    _ => Theme::System,
                 };
+                self.draft.theme = *theme;
                 self.update_page();
                 self.apply_theme();
             }

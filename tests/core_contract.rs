@@ -1,6 +1,6 @@
 use applauncher::{
     background_only, load_config, run_profile_with, save_config, AppEntry, Config, Profile,
-    RunGate, Theme, WidgetPlacement,
+    ProfileIcon, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ fn app(name: &str, path: &str) -> AppEntry {
 
 fn racing() -> Profile {
     Profile {
+        icon: ProfileIcon::Default,
         id: 7,
         name: "Симрейсинг — тест".into(),
         apps: vec![
@@ -32,6 +33,7 @@ fn configured() -> Config {
         profiles: vec![
             racing(),
             Profile {
+                icon: ProfileIcon::Briefcase,
                 id: 8,
                 name: "Работа".into(),
                 apps: vec![app("Тест", r"C:\Fixtures\Dummy.exe")],
@@ -166,11 +168,28 @@ fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
     assert_eq!(actual.profiles[0].name, config.profiles[0].name);
     for (before, after) in config.profiles.iter().zip(&actual.profiles) {
         assert_eq!(before.apps.len(), after.apps.len());
+        assert_eq!(before.icon, after.icon);
         for (original, restored) in before.apps.iter().zip(&after.apps) {
             assert_eq!(original.name, restored.name);
             assert_eq!(original.path, restored.path);
         }
     }
+}
+
+#[test]
+fn legacy_and_unrecognized_icon_ids_use_the_default_icon() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let mut existing = serde_json::to_value(configured()).unwrap();
+    assert!(existing["profiles"][0].get("icon").is_none());
+    existing["profiles"][1]["icon"] = "future_icon".into();
+    fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
+    let loaded = load_config(&path).unwrap();
+    assert!(loaded
+        .profiles
+        .iter()
+        .all(|p| p.icon == ProfileIcon::Default));
+    assert_eq!(loaded.primary, Some(7));
 }
 
 #[test]
