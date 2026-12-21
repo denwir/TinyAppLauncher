@@ -426,6 +426,7 @@ impl State {
                 Theme::Light => false,
             };
         paint::set_palette(dark, high);
+        add_app::refresh_theme();
         motion::sync_windows_preferences(high);
         let palette = paint::pal();
         // Keep Windows snap, title controls and keyboard system menu, but

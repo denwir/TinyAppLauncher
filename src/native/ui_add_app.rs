@@ -123,6 +123,18 @@ unsafe fn update_frame(h: HWND, data: &Dialog) {
     }
 }
 
+pub(super) unsafe fn refresh_theme() {
+    let h = ACTIVE.get();
+    if h.is_null() {
+        return;
+    }
+    let data = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog;
+    if let Some(data) = data.as_ref() {
+        update_frame(h, data);
+        RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
 unsafe fn layout(h: HWND, data: &Dialog) {
     let dpi = GetDpiForWindow(h).max(96) as i32;
     let u = |n| px(n, dpi);
@@ -254,20 +266,15 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DRAWITEM => return paint::draw_item(lp),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return colors(h, msg, wp, lp),
         WM_ERASEBKGND => return 1,
-        WM_SHOWWINDOW | WM_PAINT | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+        WM_SHOWWINDOW | WM_PAINT => {
             let data = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog;
             if let Some(data) = data.as_ref() {
-                match msg {
-                    WM_SHOWWINDOW => {
-                        let frame = data.frame.get();
-                        if !frame.is_null() {
-                            ShowWindow(frame, if wp == 0 { SW_HIDE } else { SW_SHOWNOACTIVATE });
-                        }
-                    }
-                    WM_PAINT => paint::paint_add_app(h, data.frame.get()),
-                    _ => {
-                        update_frame(h, data);
-                        InvalidateRect(h, null(), 0);
+                if msg == WM_PAINT {
+                    paint::paint_add_app(h, data.frame.get());
+                } else {
+                    let frame = data.frame.get();
+                    if !frame.is_null() {
+                        ShowWindow(frame, if wp == 0 { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
                 }
             }
