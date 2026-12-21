@@ -81,8 +81,9 @@ const CONTROLS: &[(usize, &str, &str, u32)] = &[
     (GENERAL, "BUTTON", "Общие настройки", BTN),
     (TITLE, "STATIC", "", LABEL),
     (DESC, "STATIC", "", LABEL),
-    (NAME_FRAME, "STATIC", "", LABEL | WS_CLIPSIBLINGS),
+    // Win32 puts new siblings below existing ones. The edit stays above its frame.
     (NAME, "EDIT", "", EDIT),
+    (NAME_FRAME, "STATIC", "", LABEL | WS_CLIPSIBLINGS),
     (PRIMARY, "BUTTON", PRIMARY_LABEL, BTN),
     (MORE, "BUTTON", "Действия с профилем", BTN),
     (SECTION, "STATIC", "", LABEL),

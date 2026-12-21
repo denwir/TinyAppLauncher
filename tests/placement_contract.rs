@@ -96,10 +96,6 @@ fn larger_square_checks_its_added_width_and_height() {
     let overlap = rect(556, 104, 557, 105);
     assert_eq!(find(&[overlap], 40), Some(rect(563, 104, 603, 144)));
     assert_eq!(find(&[overlap], 34), Some(rect(516, 107, 550, 141)));
-
-    let border = rect(0, 0, 1000, 109);
-    assert_eq!(find(&[border], 40), None);
-    assert_eq!(find(&[border], 34), Some(rect(516, 109, 550, 143)));
 }
 
 #[test]
