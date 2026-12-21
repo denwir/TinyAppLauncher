@@ -205,6 +205,34 @@ fn control_pixel(x: i32, y: i32, radius: i32, colors: [u32; 3]) -> [u8; 4] {
     [blue, green, red, 0]
 }
 
+/// Focus recolors the existing rounded edge, like a native text field in our editor.
+pub(super) fn focus_border(
+    focused: bool,
+    fill: u32,
+    border: u32,
+    accent: u32,
+    contrast: u32,
+) -> u32 {
+    if !focused {
+        border
+    } else if accent == fill || accent == border {
+        // An accent-filled button (or a row already accented on hover) needs
+        // a contrasting edge rather than a second, inset outline.
+        contrast
+    } else {
+        accent
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn focus_edge_keeps_text_field_accent_but_contrasts_an_accent_filled_button() {
+    assert_eq!(focus_border(false, 0, 1, 2, 3), 1);
+    assert_eq!(focus_border(true, 0, 1, 2, 3), 2);
+    assert_eq!(focus_border(true, 2, 2, 2, 3), 3);
+    assert_eq!(focus_border(true, 0, 2, 2, 3), 3);
+}
+
 /// Paint a rounded control on a known opaque background. Only the four
 /// corners need pixel blending. The straight edges are one physical pixel.
 pub(super) unsafe fn control(dc: HDC, r: RECT, dpi: i32, backing: u32, bg: u32, border: u32) {

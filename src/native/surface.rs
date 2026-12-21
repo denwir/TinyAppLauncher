@@ -1107,11 +1107,13 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let active = hot || focus || pressed || expanded;
                     fill(d.hDC, &r, p.bg);
                     if active {
-                        let border = if menu && (pressed || focus) {
-                            p.accent
-                        } else {
-                            p.active
-                        };
+                        let border = corners::focus_border(
+                            focus,
+                            p.active,
+                            if menu && pressed { p.accent } else { p.active },
+                            p.accent,
+                            p.selected,
+                        );
                         corners::control(d.hDC, r, f.dpi, p.bg, p.active, border);
                     }
                     let (name, ico) =
@@ -1193,9 +1195,6 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             if active { p.selected } else { p.muted },
                             DT_RIGHT,
                         );
-                    }
-                    if !menu && focus {
-                        DrawFocusRect(d.hDC, &r);
                     }
                 }
             });

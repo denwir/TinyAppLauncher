@@ -263,15 +263,22 @@ impl Canvas {
             color,
         );
     }
-    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32) {
+    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32, focused: bool) {
         let enabled = t >= 0.5;
         let p = self.p;
         let track = if enabled { p.accent } else { p.base };
+        let border = if enabled { p.accent } else { p.quiet };
         self.round(
             self.rr(x, y, 34, 18),
             backing,
             track,
-            if enabled { p.accent } else { p.quiet },
+            corners::focus_border(
+                focused,
+                track,
+                border,
+                p.accent,
+                if enabled { p.ink } else { p.text },
+            ),
         );
         let knob = x + 3 + (15.0 * t).round() as i32;
         let color = if enabled { p.ink } else { p.quiet };
@@ -513,6 +520,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     if d.CtlType == ODT_BUTTON {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let pressed = d.itemState & ODS_SELECTED != 0;
+        let focused = !disabled && d.itemState & ODS_FOCUS != 0;
         let primary = matches!(id, SAVE | NEW_PROFILE | COMMIT_APP);
         let outside = if matches!(id, ROW_UP | ROW_DOWN | ROW_MINUS) && p.high {
             p.active
@@ -564,36 +572,36 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 (h - 18) / 2,
                 motion::progress(STARTUP_ON.get()),
                 p.card,
+                focused,
             );
-            if d.itemState & ODS_FOCUS != 0 {
-                a.focus(a.rr(w - 57, (h - 26) / 2, 42, 26));
-            }
             return 1;
         } else if matches!(id, THEME | PLACE_VALUE) {
             a.setting_row(id);
-            a.round(a.rr(5, (h - 34) / 2, w - 18, 34), p.card, bg, p.line);
+            a.round(
+                a.rr(5, (h - 34) / 2, w - 18, 34),
+                p.card,
+                bg,
+                corners::focus_border(focused, bg, p.line, p.accent, foreground),
+            );
             a.txt(&t, 14, 0, w - 48, h, 12, false, foreground, ONE);
             a.symbol("\u{E70D}", a.rr(w - 36, 0, 18, h), 12, foreground);
-            if d.itemState & ODS_FOCUS != 0 {
-                a.focus(a.rr(8, (h - 28) / 2, w - 24, 28));
-            }
             return 1;
-        } else if id == PRIMARY {
-            a.round(a.r, outside, p.active, p.active);
-        } else {
-            a.round(
-                a.r,
-                outside,
-                bg,
-                if primary && !disabled {
-                    p.accent
-                } else if general_selected && !pressed && !disabled {
-                    active_hover_border(p, general_hover)
-                } else {
-                    p.line
-                },
-            );
         }
+        let (bg, border) = if id == PRIMARY {
+            (p.active, p.active)
+        } else if primary && !disabled {
+            (bg, p.accent)
+        } else if general_selected && !pressed && !disabled {
+            (bg, active_hover_border(p, general_hover))
+        } else {
+            (bg, p.line)
+        };
+        a.round(
+            a.r,
+            outside,
+            bg,
+            corners::focus_border(focused, bg, border, p.accent, foreground),
+        );
         let foreground = if matches!(id, PRIMARY | ADD_PROFILE) && !disabled && !pressed && !p.high
         {
             p.accent
@@ -633,9 +641,6 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             }
             _ => a.txt(&t, 3, 0, w - 6, h, 12, true, foreground, CENTER),
         }
-        if d.itemState & ODS_FOCUS != 0 {
-            a.focus(a.rr(3, 3, w - 6, h - 6));
-        }
         return 1;
     }
     let outside = if matches!(id, 12 | FOOT | NOTE) {
@@ -665,6 +670,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 (h - 18) / 2,
                 if STARTUP_ON.get() { 1.0 } else { 0.0 },
                 p.panel,
+                false,
             );
             a.txt(&t, 43, 0, w - 43, h, 12, false, p.muted, ONE);
         }
@@ -773,11 +779,13 @@ pub(super) unsafe fn paint_add_app(h: HWND, frame: HWND) {
     crate::native::corners::paint_background(dc, client, frame, a.d, p.base, p.line);
     for id in [PATH, APP_NAME] {
         let r = add_app::field(id);
-        let border = if GetFocus() == GetDlgItem(h, id as i32) {
-            p.accent
-        } else {
-            p.line
-        };
+        let border = corners::focus_border(
+            GetFocus() == GetDlgItem(h, id as i32),
+            p.card,
+            p.line,
+            p.accent,
+            p.text,
+        );
         a.round(
             a.rr(r.left, r.top, r.right - r.left, r.bottom - r.top),
             p.base,

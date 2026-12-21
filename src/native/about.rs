@@ -466,7 +466,8 @@ unsafe fn draw_button(a: About, d: &DRAWITEMSTRUCT) {
     } else {
         p.accent
     };
-    super::corners::control(dc, r, a.dpi, p.panel, bg, bg);
+    let border = super::corners::focus_border(d.itemState & ODS_FOCUS != 0, bg, bg, p.ink, p.text);
+    super::corners::control(dc, r, a.dpi, p.panel, bg, border);
     let font = SelectObject(dc, font_or_default(a.fonts[2]));
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, p.ink);
@@ -478,11 +479,6 @@ unsafe fn draw_button(a: About, d: &DRAWITEMSTRUCT) {
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
     SelectObject(dc, font);
-    if d.itemState & ODS_FOCUS != 0 {
-        let mut focus = r;
-        InflateRect(&mut focus, -scale(3, a.dpi), -scale(3, a.dpi));
-        DrawFocusRect(dc, &focus);
-    }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if let Some(mut a) = WINDOW.get().filter(|a| a.hwnd == h) {
