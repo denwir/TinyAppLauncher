@@ -4,23 +4,24 @@ use super::*;
 pub(super) unsafe fn hover(hwnd: HWND, hovered: bool) {
     let mut r = RECT::default();
     if IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            dpi => dpi as i32,
+        };
         pixels(
             hwnd,
             (r.left, r.top, r.right - r.left, r.bottom - r.top),
+            dpi,
             hovered,
         );
     }
 }
 
-pub(super) unsafe fn pixels(hwnd: HWND, slot: Slot, hovered: bool) -> bool {
+pub(super) unsafe fn pixels(hwnd: HWND, slot: Slot, dpi: i32, hovered: bool) -> bool {
     let (_, _, width, height) = slot;
     if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
         return false;
     }
-    let dpi = match GetDpiForWindow(hwnd) {
-        0 => 96,
-        dpi => dpi as i32,
-    };
     let n = ((25 * dpi + 48) / 96).clamp(1, width.min(height));
     let image = icon(n);
     if image.is_null() {

@@ -204,13 +204,14 @@ pub(crate) unsafe fn foreground_blocks_taskbar(hwnd: HWND, shell: HWND) -> bool 
     // against candidate slots, so a safe adjacent space remains available.
     winrect(hwnd).is_none_or(|bounds| !bounds.valid() || bounds.contains(r(info.rcMonitor)))
 }
-type Slot = (i32, i32, i32, i32);
+pub(crate) type Slot = (i32, i32, i32, i32);
+pub(crate) type Proof = Result<(Slot, i32), &'static str>;
 pub(crate) const FOREGROUND_TRANSITION: &str = "foreground-transition";
 pub(crate) fn slot_padding(dpi: i32) -> i32 {
     (6 * dpi + 48) / 96
 }
 
-pub fn probe(placement: WidgetPlacement) -> Result<Slot, &'static str> {
+pub(crate) fn probe(placement: WidgetPlacement) -> Proof {
     unsafe {
         if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
             return Err("com");
@@ -219,7 +220,7 @@ pub fn probe(placement: WidgetPlacement) -> Result<Slot, &'static str> {
         let result = inspect(placement, &mut reason);
         CoUninitialize();
         result
-            .map(|b| (b.left, b.top, b.right - b.left, b.bottom - b.top))
+            .map(|(b, dpi)| ((b.left, b.top, b.right - b.left, b.bottom - b.top), dpi))
             .ok_or(reason)
     }
 }
@@ -340,7 +341,7 @@ fn reserves_bottom_strip(panel: Rect, monitor: &MONITORINFO) -> bool {
             })
 }
 
-unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<Rect> {
+unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<(Rect, i32)> {
     let shell = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     let explorer_pid = pid(shell);
     if shell.is_null()
@@ -722,6 +723,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     *reason = "changed";
     if foreground_blocks_taskbar(foreground, shell)
         || IsWindowVisible(shell) == 0
+        || GetDpiForWindow(shell) != dpi as u32
         || winrect(shell)? != panel
         || winrect(tray_hwnd)? != tray
         || (position_unavailable && !reserves_bottom_strip(panel, &taskbar_monitor(shell)?))
@@ -731,7 +733,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     {
         return None;
     }
-    Some(slot)
+    Some((slot, dpi))
 }
 
 #[cfg(test)]

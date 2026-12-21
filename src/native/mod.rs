@@ -6,6 +6,7 @@ mod layered;
 mod surface;
 mod typography;
 mod ui;
+use crate::placement::{Proof, Slot};
 use applauncher::*;
 use std::{
     cell::{Cell, RefCell},
@@ -45,11 +46,9 @@ const RESTORE_ORDER_TIMER: usize = 74;
 const PLACEMENT_TIMER: usize = 73;
 const FOREGROUND_RETRIES: u8 = 3;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
-type Slot = (i32, i32, i32, i32);
-type PlacementProof = Result<Slot, &'static str>;
 type Batch = (String, Vec<StepReport>);
 static REPORT: std::sync::Mutex<Option<(RunGuard<'static>, Batch)>> = std::sync::Mutex::new(None);
-static PROOF: std::sync::Mutex<Option<(u64, PlacementProof)>> = std::sync::Mutex::new(None);
+static PROOF: std::sync::Mutex<Option<(u64, Proof)>> = std::sync::Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const GEOMETRY_READY: u32 = WM_APP + 6;
 static BUTTON_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -221,7 +220,9 @@ pub fn run() {
                     .and_then(|path| load_config(&path).ok())
                     .map_or_else(WidgetPlacement::default, |config| config.widget_placement);
                 match crate::placement::probe(placement) {
-                    Ok((x, y, w, h)) => println!("placement=available x={x} y={y} w={w} h={h}"),
+                    Ok(((x, y, w, h), _)) => {
+                        println!("placement=available x={x} y={y} w={w} h={h}")
+                    }
                     Err(reason) => println!("placement=hidden reason={reason}"),
                 }
                 return;
@@ -703,14 +704,14 @@ impl State {
         };
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
-            if let Ok((x, y, w, h)) = slot {
+            if let Ok(((x, y, w, h), dpi)) = slot {
                 let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
                 if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
                     // This stays a top-level window. Ownership keeps it above
                     // Explorer while Explorer activates its taskbar.
                     SetWindowLongPtrW(self.button, GWLP_HWNDPARENT, shell as isize);
                 }
-                if badge::pixels(self.button, (x, y, w, h), false)
+                if badge::pixels(self.button, (x, y, w, h), dpi, false)
                     && SetWindowPos(
                         self.button,
                         HWND_TOPMOST,
