@@ -6,7 +6,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows::{
-    core::Interface,
+    core::{Interface, BSTR},
     Win32::{
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         UI::Accessibility::*,
@@ -24,6 +24,11 @@ use windows_sys::Win32::{
     },
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
+fn decode_uia_string(value: BSTR) -> Option<String> {
+    // Malformed UTF-16 is unknown Explorer evidence, not a class or ID.
+    String::try_from(value).ok()
+}
+
 fn r(a: RECT) -> Rect {
     Rect {
         left: a.left,
@@ -464,7 +469,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
             *reason = "unknown-element-bounds";
             return None;
         }
-        let class = el.CachedClassName().ok()?.to_string();
+        let class = decode_uia_string(el.CachedClassName().ok()?)?;
         let owner = el.CachedProcessId().ok()?;
         let task_button = owner == explorer_pid as i32
             && t == UIA_ButtonControlTypeId
@@ -586,8 +591,8 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
             return None;
         }
         *reason = "unknown-backing";
-        let cl = e.CurrentClassName().ok()?.to_string();
-        let id = e.CurrentAutomationId().ok()?.to_string();
+        let cl = decode_uia_string(e.CurrentClassName().ok()?)?;
+        let id = decode_uia_string(e.CurrentAutomationId().ok()?)?;
         let shell_back = h == shell
             && cl == "Shell_TrayWnd"
             && ui.CompareElements(&root, &e).ok()?.as_bool()
@@ -739,6 +744,20 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uia_strings_preserve_valid_and_empty_utf16() {
+        let class = "Taskbar.TaskListButton";
+        assert_eq!(decode_uia_string(BSTR::from(class)).as_deref(), Some(class));
+        let id = "Taskbar.\u{1f4c1}";
+        assert_eq!(decode_uia_string(BSTR::from(id)).as_deref(), Some(id));
+        assert_eq!(decode_uia_string(BSTR::new()).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn malformed_uia_strings_cannot_provide_placement_evidence() {
+        assert_eq!(decode_uia_string(BSTR::from_wide(&[0xD800])), None);
+    }
 
     #[test]
     fn resize_border_falls_back_to_the_verified_compact_slot() {
