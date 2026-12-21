@@ -19,7 +19,31 @@ pub struct Profile {
     pub id: u64,
     pub name: String,
     pub apps: Vec<AppEntry>,
+    #[serde(default, skip_serializing_if = "ProfileIcon::is_default")]
+    pub icon: ProfileIcon,
 }
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileIcon {
+    Briefcase,
+    Code,
+    Game,
+    Globe,
+    Music,
+    Camera,
+    Edit,
+    Folder,
+    #[default]
+    #[serde(other)]
+    Default,
+}
+impl ProfileIcon {
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {

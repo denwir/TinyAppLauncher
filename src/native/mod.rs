@@ -1,8 +1,10 @@
 mod about;
 mod badge;
 mod corners;
+mod editor_placement;
 mod launch;
 mod layered;
+mod profile_icons;
 mod surface;
 mod typography;
 mod ui;
@@ -77,6 +79,7 @@ struct State {
     load_error: Option<String>,
     font: HFONT,
     dpi: u32,
+    editor_maximized: bool,
     fg_hook: HWINEVENTHOOK,
     shell_hook: HWINEVENTHOOK,
     status: String,
@@ -174,11 +177,6 @@ unsafe fn register(class: &str, proc: WNDPROC, ic: HICON, inst: HINSTANCE) -> bo
         ..std::mem::zeroed()
     };
     RegisterClassExW(&c) != 0
-}
-unsafe fn reveal(h: HWND) {
-    ShowWindow(h, SW_RESTORE);
-    ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
 }
 fn config_path() -> Option<PathBuf> {
     Some(
@@ -299,7 +297,6 @@ pub fn run() {
         }
         let btn = create_badge();
         BUTTON_HANDLE.store(btn as isize, Ordering::Release);
-        MAIN.store(host as isize, Ordering::Release);
         SHELL_MSG.set(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()));
         let fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -324,6 +321,9 @@ pub fn run() {
             690 * dpi as i32 / 96,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        let editor_maximized = editor_placement::restore(host, &path);
+        MAIN.store(host as isize, Ordering::Release);
+        let dpi = GetDpiForWindow(host).max(96);
         let mut s = State {
             ready: false,
             probing: false,
@@ -342,6 +342,7 @@ pub fn run() {
             load_error,
             font: null_mut(),
             dpi,
+            editor_maximized,
             fg_hook: fg,
             shell_hook: null_mut(),
             status: String::new(),
@@ -383,6 +384,7 @@ pub fn run() {
         surface::close();
         MAIN.store(0, Ordering::Release);
         with(|s| {
+            s.remember_editor();
             if !s.fg_hook.is_null() {
                 UnhookWinEvent(s.fg_hook);
             }
@@ -662,7 +664,30 @@ impl State {
             self.refresh();
             self.layout();
         }
-        reveal(self.host);
+        if IsWindowVisible(self.host) == 0 {
+            ShowWindow(
+                self.host,
+                if self.editor_maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
+        } else if IsIconic(self.host) != 0 {
+            ShowWindow(self.host, SW_RESTORE);
+        }
+        let dpi = GetDpiForWindow(self.host).max(96);
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.set_font();
+        }
+        self.layout();
+        SetForegroundWindow(self.host);
+    }
+    unsafe fn remember_editor(&mut self) {
+        if let Some(maximized) = editor_placement::remember(self.host, &self.path) {
+            self.editor_maximized = maximized;
+        }
     }
     unsafe fn place(&mut self) {
         if self.button.is_null() || self.fg_hook.is_null() || self.shell_hook.is_null() {
@@ -982,6 +1007,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_DRAWITEM => ui::draw_item(lp),
+        WM_MEASUREITEM => ui::menu::measure(lp),
         GEOMETRY_READY => {
             with(|s| s.accept_proof());
             0
@@ -1031,6 +1057,9 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             DefWindowProcW(h, m, wp, lp)
         }
         WM_SIZE => {
+            if wp == SIZE_MINIMIZED as usize {
+                ui::clear_sidebar();
+            }
             with(|s| {
                 if s.ready {
                     s.layout()
@@ -1039,6 +1068,8 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             ui::add_app::place(h);
             0
         }
+        // Initial placement already uses the destination monitor's DPI.
+        WM_DPICHANGED if MAIN.load(Ordering::Acquire) as HWND != h => 0,
         WM_DPICHANGED => {
             surface::close();
             if lp != 0 {
@@ -1067,8 +1098,8 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             let mm = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(h).max(96) as i32;
             mm.ptMinTrackSize = POINT {
-                x: 720 * dpi / 96,
-                y: 530 * dpi / 96,
+                x: editor_placement::MIN_WIDTH * dpi / 96,
+                y: editor_placement::MIN_HEIGHT * dpi / 96,
             };
             0
         }
@@ -1085,6 +1116,8 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             }
             with(|s| {
                 if s.may_close() {
+                    s.remember_editor();
+                    ui::clear_sidebar();
                     s.reset_draft();
                     ShowWindow(h, SW_HIDE);
                 }

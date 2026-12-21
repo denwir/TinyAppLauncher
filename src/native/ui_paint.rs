@@ -21,6 +21,27 @@ pub(super) struct Palette {
 const fn rgb(n: u32) -> u32 {
     ((n & 255) << 16) | (n & 0xff00) | ((n >> 16) & 255)
 }
+fn blend(from: u32, to: u32, amount: f32) -> u32 {
+    [0, 8, 16].into_iter().fold(0, |color, shift| {
+        let a = ((from >> shift) & 255) as f32;
+        let b = ((to >> shift) & 255) as f32;
+        color | (((a + (b - a) * amount).round() as u32) << shift)
+    })
+}
+fn active_hover(p: Palette, amount: f32) -> u32 {
+    if p.high {
+        p.active
+    } else {
+        blend(p.active, p.accent, amount * 0.16)
+    }
+}
+fn active_hover_border(p: Palette, amount: f32) -> u32 {
+    if p.high && amount > 0.0 {
+        p.selected_text
+    } else {
+        blend(p.line, p.accent, amount * 0.4)
+    }
+}
 const DARK: Palette = Palette {
     base: rgb(0x141c2b),
     panel: rgb(0x192335),
@@ -85,17 +106,17 @@ pub(super) unsafe fn fill(dc: HDC, r: RECT, color: u32) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
 }
-struct Canvas {
-    dc: HDC,
-    d: i32,
-    r: RECT,
-    p: Palette,
+pub(super) struct Canvas {
+    pub(super) dc: HDC,
+    pub(super) d: i32,
+    pub(super) r: RECT,
+    pub(super) p: Palette,
 }
 impl Canvas {
     fn dx(&self, v: i32) -> i32 {
         (v * self.d + 48).div_euclid(96)
     }
-    fn rr(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+    pub(super) fn rr(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
             left: self.r.left + self.dx(x),
             top: self.r.top + self.dx(y),
@@ -150,7 +171,7 @@ impl Canvas {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    unsafe fn txt(
+    pub(super) unsafe fn txt(
         &self,
         s: &str,
         x: i32,
@@ -181,7 +202,7 @@ impl Canvas {
             DeleteObject(f);
         }
     }
-    unsafe fn symbol(&self, glyph: &str, rect: RECT, size: i32, color: u32) {
+    pub(super) unsafe fn symbol(&self, glyph: &str, rect: RECT, size: i32, color: u32) {
         let font = typography::font(typography::SYMBOLS, size, FW_NORMAL as i32, self.d);
         if font.is_null() {
             return;
@@ -242,15 +263,22 @@ impl Canvas {
             color,
         );
     }
-    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32) {
+    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32, focused: bool) {
         let enabled = t >= 0.5;
         let p = self.p;
         let track = if enabled { p.accent } else { p.base };
+        let border = if enabled { p.accent } else { p.quiet };
         self.round(
             self.rr(x, y, 34, 18),
             backing,
             track,
-            if enabled { p.accent } else { p.quiet },
+            corners::focus_border(
+                focused,
+                track,
+                border,
+                p.accent,
+                if enabled { p.ink } else { p.text },
+            ),
         );
         let knob = x + 3 + (15.0 * t).round() as i32;
         let color = if enabled { p.ink } else { p.quiet };
@@ -277,7 +305,7 @@ unsafe fn draw_text(dc: HDC, chars: &[u16], mut rect: RECT, color: u32, align: u
         align | DT_NOPREFIX,
     );
 }
-const ONE: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+pub(super) const ONE: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 const CENTER: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 unsafe fn row_string(d: &DRAWITEMSTRUCT) -> String {
     if d.itemID == u32::MAX {
@@ -312,33 +340,46 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         if v.is_empty() {
             return;
         }
-        if picked && PAGE.get() != Page::General {
-            a.round(a.rr(1, 2, w - 2, h - 6), p.panel, p.active, p.line);
+        let selected = picked && PAGE.get() == Page::Profiles;
+        let hover = motion::sidebar_amount(PROFILES, d.itemID);
+        let row_bg = if selected {
+            active_hover(p, hover)
+        } else {
+            blend(p.panel, p.active, hover)
+        };
+        if selected || hover > 0.0 {
+            let border = if selected {
+                active_hover_border(p, hover)
+            } else {
+                blend(p.panel, p.line, hover)
+            };
+            a.round(a.rr(1, 2, w - 2, h - 6), p.panel, row_bg, border);
         }
         let title = parts.first().copied().unwrap_or("");
         let count = parts.get(1).copied().unwrap_or("");
         let is_primary = parts.get(2).is_some_and(|s| !s.is_empty());
-        let fg = if picked && PAGE.get() != Page::General {
+        let fg = if selected || (p.high && hover > 0.0) {
             p.selected_text
         } else {
             p.text
         };
-        let muted = if picked && PAGE.get() != Page::General && p.high {
+        let muted = if p.high && (selected || hover > 0.0) {
             fg
         } else {
             p.muted
         };
         let tile_y = (h - 30) / 2;
-        let on_profile_page = picked && PAGE.get() == Page::Profiles;
-        let tile = if on_profile_page && !p.high {
+        let tile = if selected && !p.high {
             p.active
         } else {
             p.card
         };
         let icon_color = if p.high { p.text } else { p.accent };
-        let row_bg = if on_profile_page { p.active } else { p.panel };
         a.round(a.rr(11, tile_y, 30, 30), row_bg, tile, p.line);
-        a.symbol("\u{E8FD}", a.rr(11, tile_y, 30, 30), 16, icon_color);
+        let (_, _, icon) = profile_icons::CHOICES
+            .get(d.itemData)
+            .unwrap_or(&profile_icons::CHOICES[0]);
+        a.symbol(icon, a.rr(11, tile_y, 30, 30), 16, icon_color);
         let tail = if is_primary { 24 } else { 5 };
         a.txt(title, 51, 8, w - 51 - tail, 24, 14, true, fg, ONE);
         a.txt(count, 51, 31, w - 51 - tail, 23, 12, false, muted, ONE);
@@ -452,6 +493,9 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         return 0;
     }
     let d = &*(lp as *const DRAWITEMSTRUCT);
+    if d.CtlType == ODT_MENU {
+        return menu::draw(d);
+    }
     if d.hDC.is_null()
         || d.hwndItem.is_null()
         || !matches!(d.CtlType, ODT_LISTBOX | ODT_BUTTON | ODT_STATIC)
@@ -476,6 +520,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     if d.CtlType == ODT_BUTTON {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let pressed = d.itemState & ODS_SELECTED != 0;
+        let focused = !disabled && d.itemState & ODS_FOCUS != 0;
         let primary = matches!(id, SAVE | NEW_PROFILE | COMMIT_APP);
         let outside = if matches!(id, ROW_UP | ROW_DOWN | ROW_MINUS) && p.high {
             p.active
@@ -494,10 +539,22 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         } else {
             p.card
         };
+        let general_selected = id == GENERAL && PAGE.get() == Page::General;
+        let general_hover = if id == GENERAL {
+            motion::sidebar_amount(GENERAL, 0)
+        } else {
+            0.0
+        };
         if disabled {
             bg = p.panel;
         } else if pressed {
             bg = if primary { p.active } else { p.line };
+        } else if general_hover > 0.0 {
+            bg = if general_selected {
+                active_hover(p, general_hover)
+            } else {
+                blend(bg, p.active, general_hover)
+            };
         }
         let foreground = if disabled {
             p.disabled
@@ -515,44 +572,57 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 (h - 18) / 2,
                 motion::progress(STARTUP_ON.get()),
                 p.card,
+                focused,
             );
-            if d.itemState & ODS_FOCUS != 0 {
-                a.focus(a.rr(w - 57, (h - 26) / 2, 42, 26));
-            }
             return 1;
         } else if matches!(id, THEME | PLACE_VALUE) {
             a.setting_row(id);
-            a.round(a.rr(5, (h - 34) / 2, w - 18, 34), p.card, bg, p.line);
+            a.round(
+                a.rr(5, (h - 34) / 2, w - 18, 34),
+                p.card,
+                bg,
+                corners::focus_border(focused, bg, p.line, p.accent, foreground),
+            );
             a.txt(&t, 14, 0, w - 48, h, 12, false, foreground, ONE);
             a.symbol("\u{E70D}", a.rr(w - 36, 0, 18, h), 12, foreground);
-            if d.itemState & ODS_FOCUS != 0 {
-                a.focus(a.rr(8, (h - 28) / 2, w - 24, 28));
-            }
             return 1;
-        } else if id == PRIMARY {
-            a.round(a.r, outside, p.active, p.active);
-        } else {
-            a.round(
-                a.r,
-                outside,
-                bg,
-                if primary && !disabled {
-                    p.accent
-                } else {
-                    p.line
-                },
-            );
         }
+        let (bg, border) = if id == PRIMARY {
+            (p.active, p.active)
+        } else if primary && !disabled {
+            (bg, p.accent)
+        } else if general_selected && !pressed && !disabled {
+            (bg, active_hover_border(p, general_hover))
+        } else {
+            (bg, p.line)
+        };
+        a.round(
+            a.r,
+            outside,
+            bg,
+            corners::focus_border(focused, bg, border, p.accent, foreground),
+        );
         let foreground = if matches!(id, PRIMARY | ADD_PROFILE) && !disabled && !pressed && !p.high
         {
             p.accent
-        } else if id == GENERAL && PAGE.get() != Page::General && !disabled && !pressed {
+        } else if id == GENERAL
+            && PAGE.get() != Page::General
+            && general_hover == 0.0
+            && !disabled
+            && !pressed
+        {
             p.muted
         } else {
             foreground
         };
         match id {
             ADD_PROFILE => a.symbol("\u{E710}", a.r, 16, foreground),
+            PROFILE_ICON => a.symbol(
+                profile_icons::glyph(CURRENT_PROFILE_ICON.get()),
+                a.r,
+                16,
+                foreground,
+            ),
             MORE | ROW_MINUS => a.symbol("\u{E712}", a.r, 16, foreground),
             ROW_UP => a.symbol("\u{E70E}", a.r, 13, foreground),
             ROW_DOWN => a.symbol("\u{E70D}", a.r, 13, foreground),
@@ -570,9 +640,6 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 a.symbol_label(star, &t, id, foreground);
             }
             _ => a.txt(&t, 3, 0, w - 6, h, 12, true, foreground, CENTER),
-        }
-        if d.itemState & ODS_FOCUS != 0 {
-            a.focus(a.rr(3, 3, w - 6, h - 6));
         }
         return 1;
     }
@@ -603,6 +670,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 (h - 18) / 2,
                 if STARTUP_ON.get() { 1.0 } else { 0.0 },
                 p.panel,
+                false,
             );
             a.txt(&t, 43, 0, w - 43, h, 12, false, p.muted, ONE);
         }
@@ -711,11 +779,13 @@ pub(super) unsafe fn paint_add_app(h: HWND, frame: HWND) {
     crate::native::corners::paint_background(dc, client, frame, a.d, p.base, p.line);
     for id in [PATH, APP_NAME] {
         let r = add_app::field(id);
-        let border = if GetFocus() == GetDlgItem(h, id as i32) {
-            p.accent
-        } else {
-            p.line
-        };
+        let border = corners::focus_border(
+            GetFocus() == GetDlgItem(h, id as i32),
+            p.card,
+            p.line,
+            p.accent,
+            p.text,
+        );
         a.round(
             a.rr(r.left, r.top, r.right - r.left, r.bottom - r.top),
             p.base,
