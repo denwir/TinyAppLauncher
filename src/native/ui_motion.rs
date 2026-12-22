@@ -24,6 +24,55 @@ thread_local! {
     static CONTROL: Cell<HWND> = const { Cell::new(null_mut()) };
     static ALLOWED: Cell<bool> = const { Cell::new(false) };
     static TWEEN: Cell<Option<Tween>> = const { Cell::new(None) };
+    static HOT_BUTTON: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+pub(in crate::native) unsafe fn attach_button_hover(hwnd: HWND) {
+    SetWindowSubclass(hwnd, Some(button_hover_proc), 1, 0);
+}
+
+pub(in crate::native) fn button_hovered(hwnd: HWND) -> bool {
+    HOT_BUTTON.get() == hwnd
+}
+
+unsafe extern "system" fn button_hover_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    sub_id: usize,
+    _: usize,
+) -> isize {
+    if msg == WM_MOUSEMOVE && !button_hovered(hwnd) {
+        let mut tracking = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        let mut cursor = POINT::default();
+        if IsWindowEnabled(hwnd) != 0
+            && GetCursorPos(&mut cursor) != 0
+            && WindowFromPoint(cursor) == hwnd
+            && TrackMouseEvent(&mut tracking) != 0
+        {
+            let previous = HOT_BUTTON.replace(hwnd);
+            if !previous.is_null() {
+                InvalidateRect(previous, null(), 0);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+    } else if (matches!(msg, WM_MOUSELEAVE | WM_NCDESTROY)
+        || matches!(msg, WM_SHOWWINDOW | WM_ENABLE) && wp == 0)
+        && button_hovered(hwnd)
+    {
+        HOT_BUTTON.set(null_mut());
+        InvalidateRect(hwnd, null(), 0);
+    }
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(button_hover_proc), sub_id);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 pub(super) unsafe fn attach(hwnd: HWND) {
     if SetWindowSubclass(hwnd, Some(proc), 1, 0) != 0 {

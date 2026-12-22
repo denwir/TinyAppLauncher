@@ -26,10 +26,19 @@ struct Menu {
     handle: HMENU,
     items: Vec<Item>,
     dpi: i32,
+    icons_only: bool,
 }
 thread_local! { static ACTIVE: RefCell<Option<Menu>> = const { RefCell::new(None) }; }
 
 pub(super) unsafe fn track(owner: HWND, anchor: HWND, items: &[Item]) -> usize {
+    track_menu(owner, anchor, items, false)
+}
+
+pub(super) unsafe fn track_icons(owner: HWND, anchor: HWND, items: &[Item]) -> usize {
+    track_menu(owner, anchor, items, true)
+}
+
+unsafe fn track_menu(owner: HWND, anchor: HWND, items: &[Item], icons_only: bool) -> usize {
     let mut bounds = RECT::default();
     if GetWindowRect(anchor, &mut bounds) == 0 {
         return 0;
@@ -51,7 +60,12 @@ pub(super) unsafe fn track(owner: HWND, anchor: HWND, items: &[Item]) -> usize {
         let info = MENUITEMINFOW {
             cbSize: size_of::<MENUITEMINFOW>() as u32,
             fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING,
-            fType: MFT_OWNERDRAW,
+            fType: MFT_OWNERDRAW
+                | if icons_only && index != 0 && index.is_multiple_of(6) {
+                    MFT_MENUBREAK
+                } else {
+                    0
+                },
             fState: if item.enabled {
                 MFS_ENABLED
             } else {
@@ -72,6 +86,7 @@ pub(super) unsafe fn track(owner: HWND, anchor: HWND, items: &[Item]) -> usize {
             handle: menu,
             items: items.to_vec(),
             dpi: GetDpiForWindow(anchor).max(96) as i32,
+            icons_only,
         }));
         let command = TrackPopupMenu(
             menu,
@@ -110,8 +125,9 @@ pub(in super::super) unsafe fn measure(lp: isize) -> isize {
         {
             return 0;
         }
-        measure.itemWidth = ((208 * menu.dpi + 48) / 96) as u32;
-        measure.itemHeight = ((32 * menu.dpi + 48) / 96) as u32;
+        let (width, height) = if menu.icons_only { (44, 44) } else { (208, 32) };
+        measure.itemWidth = ((width * menu.dpi + 48) / 96) as u32;
+        measure.itemHeight = ((height * menu.dpi + 48) / 96) as u32;
         1
     })
 }
@@ -150,6 +166,13 @@ pub(super) unsafe fn draw(draw: &DRAWITEMSTRUCT) -> isize {
         paint::fill(draw.hDC, r, if selected { p.active } else { p.card });
         let width = (r.right - r.left) * 96 / menu.dpi;
         let height = (r.bottom - r.top) * 96 / menu.dpi;
+        if menu.icons_only {
+            a.symbol(item.glyph, r, 20, color);
+            if item.checked {
+                a.symbol("\u{E73E}", a.rr(width - 17, 0, 15, 16), 10, color);
+            }
+            return 1;
+        }
         let left = if item.glyph.is_empty() { 12 } else { 35 };
         if !item.glyph.is_empty() {
             a.symbol(item.glyph, a.rr(10, 0, 20, height), 16, color);

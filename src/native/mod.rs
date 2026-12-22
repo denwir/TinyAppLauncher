@@ -1,3 +1,41 @@
+type Text = (&'static str, &'static str);
+const EDITOR_TITLE: Text = (
+    "AppLauncher • Профили запуска",
+    "AppLauncher • Launch profiles",
+);
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+fn language() -> Language {
+    if ENGLISH.load(Ordering::Relaxed) {
+        Language::English
+    } else {
+        Language::Russian
+    }
+}
+
+fn set_language(language: Language) {
+    ENGLISH.store(language == Language::English, Ordering::Relaxed);
+}
+
+fn localize((russian, english): Text) -> &'static str {
+    language().text(russian, english)
+}
+
+macro_rules! tr {
+    ($ru:literal, $en:literal) => {
+        localize(($ru, $en))
+    };
+}
+
+macro_rules! trf {
+    ($ru:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        match language() {
+            Language::Russian => format!($ru $(, $arg)*),
+            Language::English => format!($en $(, $arg)*),
+        }
+    };
+}
+
 mod about;
 mod badge;
 mod corners;
@@ -14,7 +52,7 @@ use applauncher::*;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
 };
@@ -201,27 +239,39 @@ fn confirm(hwnd: HWND, text: &str) -> bool {
     }
 }
 fn icon(px: i32) -> HICON {
-    let ico = include_bytes!("../../assets/AppLauncher.ico");
-    let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
-    let e = ico[6..6 + n * 16]
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .min_by_key(|e| (if e[0] == 0 { 256 } else { e[0] as i32 } - px).abs())
-        .unwrap();
-    let off = u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
-    let len = u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize;
-    unsafe {
-        CreateIconFromResourceEx(
-            ico[off..off + len].as_ptr(),
-            len as u32,
-            1,
-            0x30000,
-            px,
-            px,
-            LR_DEFAULTCOLOR,
-        )
-    }
+    icon_from_ico(include_bytes!("../../assets/AppLauncher.ico"), px)
+}
+
+fn icon_from_ico(ico: &[u8], px: i32) -> HICON {
+    let pick = || -> Option<HICON> {
+        let n = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?) as usize;
+        let entries = ico.get(6..6 + n * 16)?;
+        let entry = entries
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .min_by_key(|e| (if e[0] == 0 { 256 } else { e[0] as i32 } - px).abs())?;
+        let off = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let bytes = ico.get(off..off.checked_add(len)?)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let image = unsafe {
+            CreateIconFromResourceEx(
+                bytes.as_ptr(),
+                len as u32,
+                1,
+                0x30000,
+                px,
+                px,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        (!image.is_null()).then_some(image)
+    };
+    // Callers destroy the returned icon, so copy the shared stock icon.
+    pick().unwrap_or_else(|| unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) })
 }
 unsafe fn register(class: &str, proc: WNDPROC, ic: HICON, inst: HINSTANCE) -> bool {
     let name = w(class);
@@ -246,6 +296,42 @@ fn config_path() -> Option<PathBuf> {
             .join("AppLauncher")
             .join("config.json"),
     )
+}
+
+fn is_config_temp_name(name: &str) -> bool {
+    name.strip_prefix(".applauncher-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(pid, nonce)| {
+            !pid.is_empty()
+                && !nonce.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && nonce.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn clean_stale_config_temp(dir: &Path) {
+    // A crash between the temp write and the replace leaves .applauncher-*.tmp.
+    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(86400));
+    let _ = std::fs::read_dir(dir).map(|entries| {
+        for entry in entries.flatten() {
+            let name_str = entry.file_name();
+            let Some(name) = name_str.to_str() else {
+                continue;
+            };
+            if is_config_temp_name(name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .zip(cutoff)
+                    .is_some_and(|(m, c)| m <= c);
+                if stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    });
 }
 unsafe fn create_badge() -> HWND {
     CreateWindowExW(
@@ -291,6 +377,16 @@ pub fn run() {
             }
             _ => {}
         }
+        let Some(path) = config_path() else {
+            error(
+                null_mut(),
+                tr!(
+                    "Не задана папка LOCALAPPDATA.",
+                    "The LOCALAPPDATA folder is unavailable."
+                ),
+            );
+            return;
+        };
         let background = mode == StartupMode::Resident;
         let mutex = CreateMutexW(
             null(),
@@ -299,36 +395,58 @@ pub fn run() {
         );
         let last = GetLastError();
         if mutex.is_null() {
-            error(null_mut(), "Не удалось открыть блокировку экземпляра.");
+            error(
+                null_mut(),
+                tr!(
+                    "Не удалось открыть блокировку экземпляра.",
+                    "Could not open the single-instance lock."
+                ),
+            );
             return;
         }
         if last == ERROR_ALREADY_EXISTS {
             if !background {
-                for _ in 0..30 {
-                    let h = FindWindowW(w(HOST).as_ptr(), null());
-                    if !h.is_null() {
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(h, &mut pid);
-                        AllowSetForegroundWindow(pid);
-                        PostMessageW(h, ACT, 0, 0);
+                let mut posted = false;
+                // Two bounded passes: the first instance may still be creating
+                // its host window when the second copy wins the mutex race.
+                for pass in 0..2 {
+                    for _ in 0..30 {
+                        let h = FindWindowW(w(HOST).as_ptr(), null());
+                        if !h.is_null() {
+                            let mut pid = 0;
+                            GetWindowThreadProcessId(h, &mut pid);
+                            AllowSetForegroundWindow(pid);
+                            posted = PostMessageW(h, ACT, 0, 0) != 0;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                    }
+                    if posted || pass == 1 {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                if !posted {
+                    error(
+                        null_mut(),
+                        tr!(
+                            "Не удалось передать команду запущенной копии AppLauncher.",
+                            "Could not contact the running copy of AppLauncher."
+                        ),
+                    );
                 }
             }
             CloseHandle(mutex);
             return;
         }
-        let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        let Some(path) = config_path() else {
-            error(null_mut(), "Не задана папка LOCALAPPDATA.");
-            CloseHandle(mutex);
-            return;
-        };
+        // Take the resident snapshot once the single-instance lock is established.
         let (config, load_error) = match load_config(&path) {
-            Ok(c) => (c, None),
-            Err(e) => (Config::default(), Some(e)),
+            Ok(config) => (config, None),
+            Err(error) => (Config::default(), Some(error)),
         };
+        set_language(config.language);
+        let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        clean_stale_config_temp(path.parent().unwrap_or(Path::new(".")));
         let startup_error = if load_error.is_none() && path.is_file() {
             launch::startup(config.startup, launch::StartupChange::Reconcile)
                 .err()
@@ -343,14 +461,20 @@ pub fn run() {
             || !register(BUTTON, Some(button_proc), small, inst)
             || !register(SURFACE, Some(surface::proc), small, inst)
         {
-            error(null_mut(), "Не удалось зарегистрировать окна Windows.");
+            error(
+                null_mut(),
+                tr!(
+                    "Не удалось зарегистрировать окна Windows.",
+                    "Could not register the application windows."
+                ),
+            );
             CloseHandle(mutex);
             return;
         }
         let host = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             w(HOST).as_ptr(),
-            w("AppLauncher • Профили запуска").as_ptr(),
+            w(localize(EDITOR_TITLE)).as_ptr(),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -362,7 +486,13 @@ pub fn run() {
             null(),
         );
         if host.is_null() {
-            error(null_mut(), "Не удалось создать окно настроек.");
+            error(
+                null_mut(),
+                tr!(
+                    "Не удалось создать окно настроек.",
+                    "Could not create the settings window."
+                ),
+            );
             CloseHandle(mutex);
             return;
         }
@@ -435,7 +565,10 @@ pub fn run() {
                     let code = GetLastError();
                     error(
                         host,
-                        &format!("Не удалось прочитать очередь сообщений Windows ({code})."),
+                        &trf!(
+                            "Не удалось прочитать очередь сообщений Windows ({code}).",
+                            "Could not read the Windows message queue ({code})."
+                        ),
                     );
                 }
                 break;
@@ -749,7 +882,10 @@ impl State {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         if self.shell_hook.is_null() || self.fg_hook.is_null() || SHELL_MSG.get() == 0 {
-            self.set_status("Кнопка скрыта: Windows не предоставила уведомления панели задач.");
+            self.set_status(tr!(
+                "Кнопка скрыта: Windows не предоставила уведомления панели задач.",
+                "Button hidden: Windows taskbar notifications are unavailable."
+            ));
         }
     }
     unsafe fn open(&mut self) {
@@ -966,16 +1102,22 @@ impl State {
             return;
         }
         if p.apps.is_empty() {
-            self.set_status("Профиль пуст. Добавьте приложение.");
+            self.set_status(tr!(
+                "Профиль пуст. Добавьте приложение.",
+                "This profile is empty. Add an application."
+            ));
             self.open();
             return;
         }
         let Some(guard) = GATE.try_enter() else {
-            self.set_status("Профиль уже запускается.");
+            self.set_status(tr!(
+                "Профиль уже запускается.",
+                "A profile is already launching."
+            ));
             return;
         };
         let h = self.host as isize;
-        self.set_status(&format!("Запуск: {}", p.name));
+        self.set_status(&trf!("Запуск: {}", "Launching: {}", p.name));
         let r = std::thread::Builder::new()
             .name("profile-launch".into())
             .spawn(move || {
@@ -998,7 +1140,7 @@ impl State {
     unsafe fn request_exit(&mut self) {
         if self.exiting {
             if launch_finished(self.launch_worker.as_ref())
-                || confirm(self.host, "Запуск профиля ещё не завершён. Выйти сейчас и пропустить оставшиеся приложения?")
+                || confirm(self.host, tr!("Запуск профиля ещё не завершён. Выйти сейчас и пропустить оставшиеся приложения?", "The profile is still launching. Exit now and skip the remaining applications?"))
             {
                 KillTimer(self.host, EXIT_TIMER);
                 PostQuitMessage(0);
@@ -1012,12 +1154,18 @@ impl State {
         if SetTimer(self.host, EXIT_TIMER, 50, None) == 0 {
             error(
                 self.host,
-                "Не удалось дождаться завершения запуска. Повторите выход.",
+                tr!(
+                    "Не удалось дождаться завершения запуска. Повторите выход.",
+                    "Could not wait for the launch to finish. Try exiting again."
+                ),
             );
             return;
         }
         self.exiting = true;
-        self.set_status("Ожидание запуска. Для немедленного выхода выберите «Выход» ещё раз.");
+        self.set_status(tr!(
+            "Ожидание запуска. Для немедленного выхода выберите «Выход» ещё раз.",
+            "Waiting for launch to finish. Choose Exit again to quit immediately."
+        ));
     }
     unsafe fn show_surface(&mut self, menu: bool, keyboard: bool) {
         let Some((generation, (x, y, w, h))) = self.visible else {
@@ -1191,7 +1339,10 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                 KillTimer(h, PLACEMENT_TIMER);
                 if SetTimer(h, PLACEMENT_TIMER, 125, None) == 0 {
                     surface::close();
-                    s.set_status("Кнопка скрыта: Windows не подтвердила свободное место.");
+                    s.set_status(tr!(
+                        "Кнопка скрыта: Windows не подтвердила свободное место.",
+                        "Button hidden: Windows could not confirm free taskbar space."
+                    ));
                 }
                 if m == WM_SETTINGCHANGE && s.ready {
                     s.apply_theme()
@@ -1290,8 +1441,9 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                     .iter()
                     .filter_map(|x| x.error.as_ref().map(|e| format!("{}: {}", x.name, e)))
                     .collect();
-                let status = format!(
+                let status = trf!(
                     "{name}: передано Windows {}/{}.",
+                    "{name}: sent {}/{} to Windows.",
                     steps.len() - errors.len(),
                     steps.len()
                 );
@@ -1426,6 +1578,27 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn config_cleanup_recognizes_only_launcher_temp_names() {
+        assert!(super::is_config_temp_name(".applauncher-42-0.tmp"));
+        for name in [
+            ".applauncher-backup.tmp",
+            ".applauncher--0.tmp",
+            ".applauncher-42-.tmp",
+            ".applauncher-42-0-1.tmp",
+            ".applauncher-42-0.json",
+        ] {
+            assert!(!super::is_config_temp_name(name));
+        }
+    }
+
+    #[test]
+    fn truncated_ico_returns_an_owned_fallback_icon() {
+        let image = super::icon_from_ico(&[], 32);
+        assert!(!image.is_null());
+        assert_ne!(unsafe { super::DestroyIcon(image) }, 0);
+    }
+
     use super::*;
 
     #[test]

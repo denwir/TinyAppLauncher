@@ -1,6 +1,6 @@
 //! Modeless native About window. Static text and the real push button retain
 //! stock Windows accessibility semantics; only their chrome is styled.
-use super::{icon, typography, w, Theme};
+use super::{icon, localize, typography, w, Text, Theme};
 use std::{
     cell::Cell,
     mem::size_of,
@@ -21,10 +21,15 @@ use windows_sys::Win32::{
 };
 
 const CLASS: &str = "Denwir.AppLauncher.About.v1";
-const CAPTION: &str = "О программе — AppLauncher";
-const VERSION: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
-const DESCRIPTION: &str =
-    "Объединяйте приложения в профили и запускайте их по порядку одним действием.";
+const CAPTION: Text = ("О программе — AppLauncher", "About AppLauncher");
+const VERSION: Text = (
+    concat!("Версия ", env!("CARGO_PKG_VERSION")),
+    concat!("Version ", env!("CARGO_PKG_VERSION")),
+);
+const DESCRIPTION: Text = (
+    "Объединяйте приложения в профили и запускайте их по порядку одним действием.",
+    "Group applications into profiles and launch them in order with one action.",
+);
 const CLOSE: i32 = IDOK;
 const TITLE: i32 = 202;
 const RELEASE: i32 = 204;
@@ -338,7 +343,7 @@ pub(super) unsafe fn show(owner: HWND, placement: HWND, theme: Theme) {
     let h = CreateWindowExW(
         EX_STYLE,
         name.as_ptr(),
-        w(CAPTION).as_ptr(),
+        w(localize(CAPTION)).as_ptr(),
         STYLE,
         b.left,
         b.top,
@@ -365,13 +370,13 @@ pub(super) unsafe fn show(owner: HWND, placement: HWND, theme: Theme) {
         h,
         CLOSE,
         "BUTTON",
-        "Закрыть",
+        tr!("Закрыть", "Close"),
         WS_TABSTOP | BS_OWNERDRAW as u32,
     );
     let needed = [
         child(h, TITLE, "STATIC", "AppLauncher", 0),
-        child(h, BODY, "STATIC", DESCRIPTION, 0),
-        child(h, RELEASE, "STATIC", VERSION, 0),
+        child(h, BODY, "STATIC", localize(DESCRIPTION), 0),
+        child(h, RELEASE, "STATIC", localize(VERSION), 0),
         close,
     ];
     if needed.iter().any(|c| c.is_null())
@@ -380,12 +385,27 @@ pub(super) unsafe fn show(owner: HWND, placement: HWND, theme: Theme) {
         DestroyWindow(h);
         return;
     }
+    super::ui::attach_button_hover(close);
     replace_resources(a);
     native_frame(h, a.palette);
     layout(a);
     ShowWindow(h, SW_SHOWNORMAL);
     SetForegroundWindow(h);
     SetFocus(close);
+}
+
+pub(super) unsafe fn refresh_language() {
+    if let Some(a) = WINDOW.get() {
+        SetWindowTextW(a.hwnd, w(localize(CAPTION)).as_ptr());
+        for (id, text) in [
+            (BODY, localize(DESCRIPTION)),
+            (RELEASE, localize(VERSION)),
+            (CLOSE, tr!("Закрыть", "Close")),
+        ] {
+            SetWindowTextW(GetDlgItem(a.hwnd, id), w(text).as_ptr());
+        }
+        RedrawWindow(a.hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 
 unsafe extern "system" fn close_button_proc(
@@ -462,19 +482,24 @@ unsafe fn draw_button(a: About, d: &DRAWITEMSTRUCT) {
     let mut r = d.rcItem;
     let dc = d.hDC;
     fill(dc, r, p.base);
-    let bg = if d.itemState & ODS_SELECTED != 0 {
+    let hot = super::ui::button_hovered(d.hwndItem);
+    let bg = if d.itemState & ODS_SELECTED != 0 || hot {
         p.active
     } else {
         p.accent
     };
-    let border = super::corners::focus_border(d.itemState & ODS_FOCUS != 0, bg, bg, p.ink, p.text);
+    let border = if hot && d.itemState & ODS_FOCUS == 0 {
+        p.ink
+    } else {
+        super::corners::focus_border(d.itemState & ODS_FOCUS != 0, bg, bg, p.ink, p.text)
+    };
     super::corners::control(dc, r, a.dpi, p.base, bg, border);
     let font = SelectObject(dc, font_or_default(a.fonts[2]));
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, p.ink);
     DrawTextW(
         dc,
-        w("Закрыть").as_ptr(),
+        w(tr!("Закрыть", "Close")).as_ptr(),
         -1,
         &mut r,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,

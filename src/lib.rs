@@ -34,6 +34,21 @@ pub enum ProfileIcon {
     Camera,
     Edit,
     Folder,
+    Calendar,
+    Education,
+    Mail,
+    Video,
+    People,
+    Cloud,
+    Shield,
+    Home,
+    Travel,
+    Shopping,
+    Heart,
+    Calculator,
+    Printer,
+    Package,
+    Car,
     #[default]
     #[serde(other)]
     Default,
@@ -51,6 +66,26 @@ pub enum Theme {
     System,
     Dark,
     Light,
+}
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Russian,
+    English,
+}
+
+impl Language {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn text<'a>(self, russian: &'a str, english: &'a str) -> &'a str {
+        match self {
+            Self::Russian => russian,
+            Self::English => english,
+        }
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +106,8 @@ pub struct Config {
     pub startup: bool,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default, skip_serializing_if = "Language::is_default")]
+    pub language: Language,
     #[serde(default)]
     pub widget_placement: WidgetPlacement,
 }
@@ -82,6 +119,7 @@ impl Default for Config {
             profiles: vec![],
             startup: false,
             theme: Theme::System,
+            language: Language::Russian,
             widget_placement: WidgetPlacement::default(),
         }
     }
@@ -111,37 +149,70 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!(
-                "Неподдерживаемая версия конфигурации: {}",
+                "{}: {}",
+                self.language.text(
+                    "Неподдерживаемая версия конфигурации",
+                    "Unsupported configuration version"
+                ),
                 self.version
             ));
         }
         if self.profiles.len() > 128 {
-            return Err("Максимум 128 профилей".into());
+            return Err(self
+                .language
+                .text("Максимум 128 профилей", "Maximum of 128 profiles")
+                .into());
         }
         let mut ids = HashSet::new();
         for p in &self.profiles {
             if p.id == 0 || !ids.insert(p.id) || !label(&p.name) {
-                return Err("Некорректное имя или идентификатор профиля".into());
+                return Err(self
+                    .language
+                    .text(
+                        "Некорректное имя или идентификатор профиля",
+                        "Invalid profile name or ID",
+                    )
+                    .into());
             }
             if p.apps.len() > 256 {
-                return Err("Максимум 256 приложений в профиле".into());
+                return Err(self
+                    .language
+                    .text(
+                        "Максимум 256 приложений в профиле",
+                        "Maximum of 256 applications per profile",
+                    )
+                    .into());
             }
             for a in &p.apps {
                 if !label(&a.name) || !valid_app_path(&a.path) {
                     return Err(format!(
-                        "Нужен локальный абсолютный путь к EXE или LNK: {}",
+                        "{}: {}",
+                        self.language.text(
+                            "Нужен локальный абсолютный путь к EXE или LNK",
+                            "An absolute local path to an EXE or LNK is required"
+                        ),
                         a.path.display()
                     ));
                 }
             }
         }
         if self.primary.map_or(!ids.is_empty(), |p| !ids.contains(&p)) {
-            return Err("Основной профиль не существует".into());
+            return Err(self
+                .language
+                .text(
+                    "Основной профиль не существует",
+                    "The main profile does not exist",
+                )
+                .into());
         }
         Ok(())
     }
 }
 pub fn load_config(path: &Path) -> Result<Config, String> {
+    load_config_with_language(path, Language::default())
+}
+
+fn load_config_with_language(path: &Path, fallback: Language) -> Result<Config, String> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
@@ -152,7 +223,12 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("Слишком большой файл настроек".into());
+        return Err(fallback
+            .text(
+                "Слишком большой файл настроек",
+                "The configuration file is too large",
+            )
+            .into());
     }
     let c: Config = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     c.validate()?;
@@ -171,7 +247,13 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
     c.validate()?;
     let data = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     if data.len() as u64 > MAX_BYTES {
-        return Err("Слишком большой файл настроек".into());
+        return Err(c
+            .language
+            .text(
+                "Слишком большой файл настроек",
+                "The configuration file is too large",
+            )
+            .into());
     }
     let dir = path
         .parent()
@@ -196,10 +278,15 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
         drop(f);
         // Check the disk snapshot just before replacement. The launcher
         // serializes its own edits; external writers do not share its lock.
-        let current = load_config(path)?;
+        let current = load_config_with_language(path, c.language)?;
         if expected.is_some_and(|expected| *expected != current) {
+            // Cross-process editors can still land between the re-read above
+            // and the replace below: the check is not atomic with the replace.
             return Err(
-                "Настройки изменились на диске. Завершите AppLauncher через «Выход» и запустите снова, чтобы перечитать файл."
+                c.language.text(
+                    "Настройки изменились на диске. Завершите AppLauncher через «Выход» и запустите снова, чтобы перечитать файл.",
+                    "The settings file changed on disk. Choose Exit and restart AppLauncher to reload it.",
+                )
                     .into(),
             );
         }
@@ -214,17 +301,24 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
 fn replace(a: &Path, b: &Path) -> std::io::Result<()> {
     fs::rename(a, b)
 }
+
 #[cfg(windows)]
 fn replace(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
-    }
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
     let a: Vec<_> = a.as_os_str().encode_wide().chain([0]).collect();
     let b: Vec<_> = b.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: Both UTF-16 paths are terminated and live through the synchronous call.
-    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1 | 8) } == 0 {
+    if unsafe {
+        MoveFileExW(
+            a.as_ptr(),
+            b.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())

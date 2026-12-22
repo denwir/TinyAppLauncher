@@ -232,25 +232,33 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
         icon: i,
         action: a,
         marker: match a {
-            Action::Profile(id) if Some(id) == c.primary => Some("Основной"),
+            Action::Profile(id) if Some(id) == c.primary => Some(tr!("Основной", "Main")),
             _ => None,
         },
     };
     if page == Page::Context {
         return vec![
-            r("Профили", "\u{E8FD}", Action::Profiles),
-            r("Положение виджета", "\u{E740}", Action::PlacementMenu),
-            r("О программе", "\u{E946}", Action::About),
-            r("Выход", "\u{E8BB}", Action::Exit),
+            r(tr!("Профили", "Profiles"), "\u{E8FD}", Action::Profiles),
+            r(
+                tr!("Положение виджета", "Widget placement"),
+                "\u{E740}",
+                Action::PlacementMenu,
+            ),
+            r(tr!("О программе", "About"), "\u{E946}", Action::About),
+            r(tr!("Выход", "Exit"), "\u{E8BB}", Action::Exit),
         ];
     }
     if page == Page::Placement {
-        return std::iter::once(r("Назад", "\u{E72B}", Action::ContextMenu))
+        return std::iter::once(r(tr!("Назад", "Back"), "\u{E72B}", Action::ContextMenu))
             .chain(placement_rows(c.widget_placement))
             .collect();
     }
     if c.profiles.is_empty() {
-        return vec![r("Создать профиль", "\u{E710}", Action::Profiles)];
+        return vec![r(
+            tr!("Создать профиль", "Create profile"),
+            "\u{E710}",
+            Action::Profiles,
+        )];
     }
     c.profiles
         .iter()
@@ -269,13 +277,13 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
 }
 fn placement_rows(selected: WidgetPlacement) -> [Row; 4] {
     ui::PLACEMENTS.map(|(placement, name)| Row {
-        name: name.into(),
+        name: localize(name).into(),
         icon: if placement == selected {
             "\u{E73E}"
         } else {
             ""
         },
-        marker: (placement == selected).then_some("Выбрано"),
+        marker: (placement == selected).then_some(tr!("Выбрано", "Selected")),
         action: Action::Placement(placement),
     })
 }
@@ -442,7 +450,7 @@ unsafe fn open_submenu(trigger: HWND) {
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         w(SURFACE).as_ptr(),
-        w("Положение виджета").as_ptr(),
+        w(tr!("Положение виджета", "Widget placement")).as_ptr(),
         WS_POPUP | WS_CLIPCHILDREN,
         x,
         (row.top - inset).clamp(work.top, work.bottom - height),
@@ -619,7 +627,7 @@ unsafe fn children() {
             if f.start != 0 {
                 out.push((
                     PREV,
-                    "Назад".into(),
+                    tr!("Назад", "Back").into(),
                     RECT {
                         left: inset,
                         right: middle - u(2),
@@ -631,7 +639,7 @@ unsafe fn children() {
             if f.start + f.capacity < f.rows.len() {
                 out.push((
                     MORE,
-                    "Далее".into(),
+                    tr!("Далее", "Next").into(),
                     RECT {
                         left: middle + u(2),
                         right: client.right - inset,
@@ -747,7 +755,7 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
         w(if menu {
             "AppLauncher"
         } else {
-            "Профили запуска"
+            tr!("Профили запуска", "Launch profiles")
         })
         .as_ptr(),
         WS_POPUP | WS_CLIPCHILDREN,
@@ -1072,7 +1080,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                         r.bottom = u(32);
                         label(
                             dc,
-                            "ПРОФИЛИ ЗАПУСКА",
+                            tr!("ПРОФИЛИ ЗАПУСКА", "LAUNCH PROFILES"),
                             r,
                             f.header_font,
                             f.colors.muted,
@@ -1119,9 +1127,9 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let (name, ico) =
                         row.map(|r| (r.name.as_str(), r.icon))
                             .unwrap_or(if id == PREV {
-                                ("Назад", "\u{E72B}")
+                                (tr!("Назад", "Back"), "\u{E72B}")
                             } else {
-                                ("Далее", "\u{E72A}")
+                                (tr!("Далее", "Next"), "\u{E72A}")
                             });
                     let trailing = if row.is_some_and(|r| matches!(r.action, Action::PlacementMenu))
                     {
@@ -1279,7 +1287,7 @@ mod tests {
         };
         let rows = make_rows(&config, Page::Profiles);
         assert_eq!(rows[0].icon, profile_icons::glyph(ProfileIcon::Code));
-        assert_eq!(rows[0].marker, Some("Основной"));
+        assert_eq!(rows[0].marker, Some(tr!("Основной", "Main")));
         assert!(matches!(rows[0].action, Action::Profile(1)));
         assert_eq!(rows[1].icon, "\u{E768}");
         assert_eq!(rows[1].marker, None);
