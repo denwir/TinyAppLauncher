@@ -27,13 +27,20 @@ const DESCRIPTION: &str =
     "Объединяйте приложения в профили и запускайте их по порядку одним действием.";
 const CLOSE: i32 = IDOK;
 const TITLE: i32 = 202;
-const SUBTITLE: i32 = 203;
 const RELEASE: i32 = 204;
 const BODY: i32 = 205;
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_CLIPCHILDREN;
 const EX_STYLE: u32 = WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-const CLIENT_WIDTH: i32 = 432;
-const CLIENT_HEIGHT: i32 = 246;
+const CLIENT_WIDTH: i32 = 456;
+const CLIENT_HEIGHT: i32 = 262;
+const GUTTER: i32 = 20;
+const CARD_TOP: i32 = 20;
+const CARD_HEIGHT: i32 = 144;
+const CARD_INSET: i32 = 16;
+const ICON_SIZE: i32 = 52;
+const FOOTER_HEIGHT: i32 = 76;
+const BUTTON_WIDTH: i32 = 120;
+const BUTTON_HEIGHT: i32 = 36;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -181,15 +188,9 @@ unsafe fn replace_resources(mut current: About) {
         typography::font(typography::TEXT, 14, FW_NORMAL as i32, current.dpi),
         typography::font(typography::TEXT, 14, FW_SEMIBOLD as i32, current.dpi),
     ];
-    current.image = icon(scale(52, current.dpi));
+    current.image = icon(scale(ICON_SIZE, current.dpi));
     WINDOW.set(Some(current));
-    for (id, index) in [
-        (TITLE, 0),
-        (SUBTITLE, 1),
-        (RELEASE, 2),
-        (BODY, 1),
-        (CLOSE, 2),
-    ] {
+    for (id, index) in [(TITLE, 0), (RELEASE, 1), (BODY, 1), (CLOSE, 2)] {
         SendMessageW(
             GetDlgItem(current.hwnd, id),
             WM_SETFONT,
@@ -279,22 +280,22 @@ unsafe fn layout(a: About) {
     let mut r = RECT::default();
     GetClientRect(a.hwnd, &mut r);
     let s = |n| scale(n, a.dpi);
-    let gutter = s(24);
-    let title_x = s(92);
-    let info_x = s(40);
-    let footer = r.bottom - s(57);
+    let gutter = s(GUTTER);
+    let text_x = s(GUTTER + CARD_INSET + ICON_SIZE + 20);
+    let text_width = r.right - gutter - s(CARD_INSET) - text_x;
+    let button_x = r.right - gutter - s(BUTTON_WIDTH);
+    let action_y = r.bottom - s((FOOTER_HEIGHT + BUTTON_HEIGHT) / 2);
     for (id, x, y, width, height) in [
-        (TITLE, title_x, s(22), r.right - title_x - gutter, s(31)),
-        (SUBTITLE, title_x, s(55), r.right - title_x - gutter, s(24)),
-        (RELEASE, info_x, s(107), r.right - info_x * 2, s(22)),
-        (BODY, info_x, s(136), r.right - info_x * 2, s(43)),
+        (TITLE, text_x, s(CARD_TOP + 16), text_width, s(32)),
+        (BODY, text_x, s(CARD_TOP + 60), text_width, s(60)),
         (
-            CLOSE,
-            r.right - gutter - s(112),
-            footer + s(12),
-            s(112),
-            s(34),
+            RELEASE,
+            gutter,
+            action_y + s(9),
+            button_x - gutter - s(12),
+            s(22),
         ),
+        (CLOSE, button_x, action_y, s(BUTTON_WIDTH), s(BUTTON_HEIGHT)),
     ] {
         MoveWindow(GetDlgItem(a.hwnd, id), x, y, width.max(0), height, 1);
     }
@@ -360,21 +361,21 @@ pub(super) unsafe fn show(owner: HWND, placement: HWND, theme: Theme) {
         image: null_mut(),
     };
     WINDOW.set(Some(a));
+    let close = child(
+        h,
+        CLOSE,
+        "BUTTON",
+        "Закрыть",
+        WS_TABSTOP | BS_OWNERDRAW as u32,
+    );
     let needed = [
         child(h, TITLE, "STATIC", "AppLauncher", 0),
-        child(h, SUBTITLE, "STATIC", "Запуск приложений по профилям", 0),
-        child(h, RELEASE, "STATIC", VERSION, 0),
         child(h, BODY, "STATIC", DESCRIPTION, 0),
-        child(
-            h,
-            CLOSE,
-            "BUTTON",
-            "Закрыть",
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-        ),
+        child(h, RELEASE, "STATIC", VERSION, 0),
+        close,
     ];
     if needed.iter().any(|c| c.is_null())
-        || SetWindowSubclass(needed[4], Some(close_button_proc), 1, 0) == 0
+        || SetWindowSubclass(close, Some(close_button_proc), 1, 0) == 0
     {
         DestroyWindow(h);
         return;
@@ -384,7 +385,7 @@ pub(super) unsafe fn show(owner: HWND, placement: HWND, theme: Theme) {
     layout(a);
     ShowWindow(h, SW_SHOWNORMAL);
     SetForegroundWindow(h);
-    SetFocus(needed[4]);
+    SetFocus(close);
 }
 
 unsafe extern "system" fn close_button_proc(
@@ -423,32 +424,32 @@ unsafe fn paint(h: HWND, a: About) {
     let s = |n| scale(n, a.dpi);
     let p = a.palette;
     fill(dc, r, p.base);
-    let info = RECT {
-        left: s(24),
-        top: s(92),
-        right: r.right - s(24),
-        bottom: s(188),
+    let card = RECT {
+        left: s(GUTTER),
+        top: s(CARD_TOP),
+        right: r.right - s(GUTTER),
+        bottom: s(CARD_TOP + CARD_HEIGHT),
     };
-    super::corners::control(dc, info, a.dpi, p.base, p.panel, p.line);
-    let footer = r.bottom - s(57);
-    fill(dc, RECT { top: footer, ..r }, p.panel);
+    super::corners::control(dc, card, a.dpi, p.base, p.panel, p.line);
+    let footer = r.bottom - s(FOOTER_HEIGHT);
     fill(
         dc,
         RECT {
             top: footer,
             bottom: footer + 1,
-            ..r
+            left: card.left,
+            right: card.right,
         },
         p.line,
     );
     if !a.image.is_null() {
         DrawIconEx(
             dc,
-            s(24),
-            s(24),
+            s(GUTTER + CARD_INSET),
+            s(CARD_TOP + 22),
             a.image,
-            s(52),
-            s(52),
+            s(ICON_SIZE),
+            s(ICON_SIZE),
             0,
             null_mut(),
             DI_NORMAL,
@@ -460,14 +461,14 @@ unsafe fn draw_button(a: About, d: &DRAWITEMSTRUCT) {
     let p = a.palette;
     let mut r = d.rcItem;
     let dc = d.hDC;
-    fill(dc, r, p.panel);
+    fill(dc, r, p.base);
     let bg = if d.itemState & ODS_SELECTED != 0 {
         p.active
     } else {
         p.accent
     };
     let border = super::corners::focus_border(d.itemState & ODS_FOCUS != 0, bg, bg, p.ink, p.text);
-    super::corners::control(dc, r, a.dpi, p.panel, bg, border);
+    super::corners::control(dc, r, a.dpi, p.base, bg, border);
     let font = SelectObject(dc, font_or_default(a.fonts[2]));
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, p.ink);
@@ -504,12 +505,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
                 let dc = wp as HDC;
                 let id = GetDlgCtrlID(lp as HWND);
                 let p = a.palette;
-                let bg = if matches!(id, RELEASE | BODY) {
+                let bg = if matches!(id, TITLE | BODY) {
                     p.panel
                 } else {
                     p.base
                 };
-                let fg = if matches!(id, SUBTITLE | BODY) {
+                let fg = if matches!(id, RELEASE | BODY) {
                     p.muted
                 } else {
                     p.text
