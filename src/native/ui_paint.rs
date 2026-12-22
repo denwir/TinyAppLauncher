@@ -139,19 +139,19 @@ impl Canvas {
     unsafe fn setting_row(&self, id: usize) {
         let save = SaveDC(self.dc);
         let mut r = self.r;
-        let upper = matches!(id, STARTUP | AUTOSTART_LABEL);
+        let upper = matches!(id, STARTUP | AUTOSTART_LABEL | THEME | THEME_LABEL);
         if save != 0 {
             IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
             // Only the outside corners of a settings card are exposed.
             let join = corners::radius(self.d);
-            if matches!(id, AUTOSTART_LABEL | PLACE | THEME_LABEL) {
+            if matches!(id, AUTOSTART_LABEL | PLACE | THEME_LABEL | LANGUAGE_LABEL) {
                 r.right += join;
             } else {
                 r.left -= join;
             }
             if upper {
                 r.bottom += join;
-            } else if matches!(id, PLACE | PLACE_VALUE) {
+            } else if matches!(id, PLACE | PLACE_VALUE | LANGUAGE_LABEL | LANGUAGE_VALUE) {
                 r.top -= join;
             }
         }
@@ -263,23 +263,22 @@ impl Canvas {
             color,
         );
     }
-    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32, focused: bool) {
+    unsafe fn toggle(&self, x: i32, y: i32, t: f32, backing: u32, focused: bool, hot: bool) {
         let enabled = t >= 0.5;
         let p = self.p;
         let track = if enabled { p.accent } else { p.base };
-        let border = if enabled { p.accent } else { p.quiet };
-        self.round(
-            self.rr(x, y, 34, 18),
-            backing,
-            track,
-            corners::focus_border(
-                focused,
-                track,
-                border,
-                p.accent,
-                if enabled { p.ink } else { p.text },
-            ),
-        );
+        let edge = if enabled { p.accent } else { p.quiet };
+        let ink = if enabled { p.ink } else { p.text };
+        let border = if hot && !focused {
+            if p.high {
+                ink
+            } else {
+                blend(edge, ink, 0.65)
+            }
+        } else {
+            corners::focus_border(focused, track, edge, p.accent, ink)
+        };
+        self.round(self.rr(x, y, 34, 18), backing, track, border);
         let knob = x + 3 + (15.0 * t).round() as i32;
         let color = if enabled { p.ink } else { p.quiet };
         self.round(self.rr(knob, y + 3, 12, 12), track, color, color);
@@ -347,13 +346,18 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         } else {
             blend(p.panel, p.active, hover)
         };
-        if selected || hover > 0.0 {
+        if selected || hover > 0.0 || (focus && !p.high) {
             let border = if selected {
                 active_hover_border(p, hover)
             } else {
                 blend(p.panel, p.line, hover)
             };
-            a.round(a.rr(1, 2, w - 2, h - 6), p.panel, row_bg, border);
+            a.round(
+                a.rr(1, 2, w - 2, h - 6),
+                p.panel,
+                row_bg,
+                if focus && !p.high { p.accent } else { border },
+            );
         }
         let title = parts.first().copied().unwrap_or("");
         let count = parts.get(1).copied().unwrap_or("");
@@ -437,6 +441,9 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         if save != 0 {
             RestoreDC(a.dc, save);
         }
+        if focus && !p.high {
+            a.round(a.rr(2, 2, w - 4, h - 4), base, base, p.accent);
+        }
         let rank = parts.first().copied().unwrap_or("");
         let name = parts.get(1).copied().unwrap_or("");
         let path = parts.get(2).copied().unwrap_or("");
@@ -484,7 +491,7 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
             ONE,
         );
     }
-    if focus {
+    if focus && p.high {
         a.focus(a.rr(3, 3, w - 6, h - 6));
     }
 }
@@ -521,6 +528,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let pressed = d.itemState & ODS_SELECTED != 0;
         let focused = !disabled && d.itemState & ODS_FOCUS != 0;
+        let hot = !disabled && button_hovered(d.hwndItem);
         let primary = matches!(id, SAVE | NEW_PROFILE | COMMIT_APP);
         let outside = if matches!(id, ROW_UP | ROW_DOWN | ROW_MINUS) && p.high {
             p.active
@@ -549,6 +557,14 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             bg = p.panel;
         } else if pressed {
             bg = if primary { p.active } else { p.line };
+        } else if hot {
+            bg = if p.high {
+                p.active
+            } else if primary {
+                blend(bg, p.ink, 0.14)
+            } else {
+                blend(bg, p.accent, 0.13)
+            };
         } else if general_hover > 0.0 {
             bg = if general_selected {
                 active_hover(p, general_hover)
@@ -573,28 +589,45 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 motion::progress(STARTUP_ON.get()),
                 p.card,
                 focused,
+                hot,
             );
             return 1;
-        } else if matches!(id, THEME | PLACE_VALUE) {
+        } else if matches!(id, THEME | PLACE_VALUE | LANGUAGE_VALUE) {
             a.setting_row(id);
             a.round(
                 a.rr(5, (h - 34) / 2, w - 18, 34),
                 p.card,
                 bg,
-                corners::focus_border(focused, bg, p.line, p.accent, foreground),
+                corners::focus_border(
+                    focused,
+                    bg,
+                    if hot && !focused { p.accent } else { p.line },
+                    p.accent,
+                    foreground,
+                ),
             );
             a.txt(&t, 14, 0, w - 48, h, 12, false, foreground, ONE);
             a.symbol("\u{E70D}", a.rr(w - 36, 0, 18, h), 12, foreground);
             return 1;
         }
         let (bg, border) = if id == PRIMARY {
-            (p.active, p.active)
+            (bg, p.active)
         } else if primary && !disabled {
             (bg, p.accent)
         } else if general_selected && !pressed && !disabled {
             (bg, active_hover_border(p, general_hover))
         } else {
             (bg, p.line)
+        };
+        // A hover outline also distinguishes buttons whose normal fill is already accented.
+        let border = if hot && !pressed && !focused {
+            if p.high || primary {
+                foreground
+            } else {
+                p.accent
+            }
+        } else {
+            border
         };
         a.round(
             a.r,
@@ -632,7 +665,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             RUN => a.symbol_label("\u{E768}", &t, id, foreground),
             BACK_TO_LIST => a.symbol_label("\u{E72B}", &t, id, foreground),
             PRIMARY => {
-                let star = if t == PRIMARY_LABEL {
+                let star = if t == localize(PRIMARY_LABEL) {
                     "\u{E735}"
                 } else {
                     "\u{E734}"
@@ -670,6 +703,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 (h - 18) / 2,
                 if STARTUP_ON.get() { 1.0 } else { 0.0 },
                 p.panel,
+                false,
                 false,
             );
             a.txt(&t, 43, 0, w - 43, h, 12, false, p.muted, ONE);
@@ -736,13 +770,26 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             a.txt(&t, 16, 6, w - 32, h - 12, 14, false, p.muted, CENTER);
         }
         GENERAL_HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
+        LANGUAGE_LABEL => {
+            a.setting_row(id);
+            a.txt(&t, 13, 0, w - 22, h, 14, true, p.text, ONE);
+        }
         PLACE | THEME_LABEL | AUTOSTART_LABEL => {
             a.setting_row(id);
             a.txt(&t, 13, 7, w - 22, 22, 14, true, p.text, ONE);
             let sub = match id {
-                PLACE => "Только в свободной области основной панели задач.",
-                THEME_LABEL => "Высокая контрастность Windows имеет приоритет.",
-                _ => "Появится только значок. Профили сами не запускаются.",
+                PLACE => tr!(
+                    "Только в свободной области основной панели задач.",
+                    "Uses only free space on the primary taskbar."
+                ),
+                THEME_LABEL => tr!(
+                    "Высокая контрастность Windows имеет приоритет.",
+                    "Windows high contrast takes precedence."
+                ),
+                _ => tr!(
+                    "Появится только значок. Профили сами не запускаются.",
+                    "Only the icon appears. Profiles start when you choose them."
+                ),
             };
             a.txt(
                 sub,

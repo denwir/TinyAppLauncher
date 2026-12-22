@@ -9,7 +9,7 @@ pub(super) mod add_app;
 mod icons;
 #[path = "ui_motion.rs"]
 mod motion;
-pub(super) use motion::clear_sidebar;
+pub(super) use motion::{attach_button_hover, button_hovered, clear_sidebar};
 #[path = "ui_menu.rs"]
 pub(super) mod menu;
 #[path = "ui_paint.rs"]
@@ -55,18 +55,30 @@ const FOOT: usize = 56;
 const APP_LIST_EMPTY: usize = 57;
 const APPEARANCE: usize = 58;
 const PLACE_VALUE: usize = 59;
-pub(super) const PLACEMENTS: [(WidgetPlacement, &str); 4] = [
-    (WidgetPlacement::Left, "Слева"),
-    (WidgetPlacement::Right, "Справа"),
-    (WidgetPlacement::BeforeIcons, "Перед значками"),
-    (WidgetPlacement::NextToIcons, "Рядом со значками"),
+const LANGUAGE_LABEL: usize = 72;
+const LANGUAGE_VALUE: usize = 73;
+const LANGUAGES: [(Language, &str); 2] = [
+    (Language::Russian, "Русский"),
+    (Language::English, "English"),
+];
+pub(super) const PLACEMENTS: [(WidgetPlacement, Text); 4] = [
+    (WidgetPlacement::Left, ("Слева", "Left")),
+    (WidgetPlacement::Right, ("Справа", "Right")),
+    (
+        WidgetPlacement::BeforeIcons,
+        ("Перед значками", "Before taskbar icons"),
+    ),
+    (
+        WidgetPlacement::NextToIcons,
+        ("Рядом со значками", "Next to taskbar icons"),
+    ),
 ];
 const GENERAL_HINT: usize = 60;
 const ROW_MINUS: usize = 22;
 const ROW_UP: usize = 23;
 const ROW_DOWN: usize = 24;
-const PRIMARY_LABEL: &str = "Основной профиль";
-const MAKE_PRIMARY_LABEL: &str = "Сделать основным";
+const PRIMARY_LABEL: Text = ("Основной профиль", "Main profile");
+const MAKE_PRIMARY_LABEL: Text = ("Сделать основным", "Set as main");
 const NOTE: usize = 30;
 const LIST: u32 = WS_TABSTOP
     | WS_VSCROLL
@@ -78,64 +90,133 @@ const BTN: u32 = WS_TABSTOP | BS_OWNERDRAW as u32;
 // SS_OWNERDRAW from WinUser.h; avoid importing all Win32_System_SystemServices.
 const LABEL: u32 = 0x000D;
 const EDIT: u32 = WS_TABSTOP | ES_AUTOHSCROLL as u32;
-const CONTROLS: &[(usize, &str, &str, u32)] = &[
-    (12, "STATIC", "ПРОФИЛИ", LABEL),
-    (ADD_PROFILE, "BUTTON", "Создать профиль", BTN),
-    (PROFILES, "LISTBOX", "Профили", LIST),
-    (GENERAL, "BUTTON", "Общие настройки", BTN),
-    (TITLE, "STATIC", "", LABEL),
-    (DESC, "STATIC", "", LABEL),
+const CONTROLS: &[(usize, &str, Text, u32)] = &[
+    (12, "STATIC", ("ПРОФИЛИ", "PROFILES"), LABEL),
+    (
+        ADD_PROFILE,
+        "BUTTON",
+        ("Создать профиль", "Create profile"),
+        BTN,
+    ),
+    (PROFILES, "LISTBOX", ("Профили", "Profiles"), LIST),
+    (
+        GENERAL,
+        "BUTTON",
+        ("Общие настройки", "General settings"),
+        BTN,
+    ),
+    (TITLE, "STATIC", ("", ""), LABEL),
+    (DESC, "STATIC", ("", ""), LABEL),
     // Win32 puts new siblings below existing ones. The edit stays above its frame.
-    (NAME, "EDIT", "", EDIT),
-    (NAME_FRAME, "STATIC", "", LABEL | WS_CLIPSIBLINGS),
-    (PROFILE_ICON, "BUTTON", "Иконка профиля", BTN),
+    (NAME, "EDIT", ("", ""), EDIT),
+    (NAME_FRAME, "STATIC", ("", ""), LABEL | WS_CLIPSIBLINGS),
+    (
+        PROFILE_ICON,
+        "BUTTON",
+        ("Иконка профиля", "Profile icon"),
+        BTN,
+    ),
     (PRIMARY, "BUTTON", PRIMARY_LABEL, BTN),
-    (MORE, "BUTTON", "Действия с профилем", BTN),
-    (SECTION, "STATIC", "", LABEL),
-    (ADD_APP, "BUTTON", "Добавить приложение", BTN),
+    (
+        MORE,
+        "BUTTON",
+        ("Действия с профилем", "Profile actions"),
+        BTN,
+    ),
+    (SECTION, "STATIC", ("", ""), LABEL),
+    (
+        ADD_APP,
+        "BUTTON",
+        ("Добавить приложение", "Add application"),
+        BTN,
+    ),
     (
         APPS,
         "LISTBOX",
-        "Приложения в порядке запуска",
+        (
+            "Приложения в порядке запуска",
+            "Applications in launch order",
+        ),
         LIST | WS_CLIPSIBLINGS,
     ),
     (
         APP_LIST_EMPTY,
         "STATIC",
-        "В профиле пока нет приложений. Добавьте EXE или ярлык.",
+        (
+            "В профиле пока нет приложений. Добавьте EXE или ярлык.",
+            "This profile is empty. Add an EXE or shortcut.",
+        ),
         LABEL,
     ),
-    (ROW_UP, "BUTTON", "Переместить выше", BTN),
-    (ROW_DOWN, "BUTTON", "Переместить ниже", BTN),
-    (ROW_MINUS, "BUTTON", "Действия с приложением", BTN),
-    (HINT, "STATIC", "", LABEL),
-    (MARK, "STATIC", "AppLauncher", LABEL),
-    (EMPTY, "STATIC", "Профилей пока нет", LABEL),
-    (NEW_PROFILE, "BUTTON", "Создать профиль", BTN),
+    (ROW_UP, "BUTTON", ("Переместить выше", "Move up"), BTN),
+    (ROW_DOWN, "BUTTON", ("Переместить ниже", "Move down"), BTN),
+    (
+        ROW_MINUS,
+        "BUTTON",
+        ("Действия с приложением", "Application actions"),
+        BTN,
+    ),
+    (HINT, "STATIC", ("", ""), LABEL),
+    (MARK, "STATIC", ("AppLauncher", "AppLauncher"), LABEL),
+    (
+        EMPTY,
+        "STATIC",
+        ("Профилей пока нет", "No profiles yet"),
+        LABEL,
+    ),
+    (
+        NEW_PROFILE,
+        "BUTTON",
+        ("Создать профиль", "Create profile"),
+        BTN,
+    ),
     (
         AUTOSTART_LABEL,
         "STATIC",
-        "Запускать AppLauncher при входе",
+        (
+            "Запускать AppLauncher при входе",
+            "Start AppLauncher at sign-in",
+        ),
         LABEL,
     ),
-    (STARTUP, "BUTTON", "Автозапуск", BTN),
-    (PLACE, "STATIC", "Размещение кнопки", LABEL),
-    (PLACE_VALUE, "BUTTON", "Справа", BTN),
-    (APPEARANCE, "STATIC", "ВНЕШНИЙ ВИД", LABEL),
+    (STARTUP, "BUTTON", ("Автозапуск", "Start at sign-in"), BTN),
+    (
+        PLACE,
+        "STATIC",
+        ("Размещение кнопки", "Taskbar button placement"),
+        LABEL,
+    ),
+    (PLACE_VALUE, "BUTTON", ("Справа", "Right"), BTN),
+    (APPEARANCE, "STATIC", ("ВНЕШНИЙ ВИД", "APPEARANCE"), LABEL),
     (
         GENERAL_HINT,
         "STATIC",
-        "Если панель переполнена, откройте AppLauncher из меню «Пуск».",
+        (
+            "Если панель переполнена, откройте AppLauncher из меню «Пуск».",
+            "If the taskbar is full, open AppLauncher from Start.",
+        ),
         LABEL,
     ),
-    (THEME_LABEL, "STATIC", "Тема", LABEL),
-    (THEME, "BUTTON", "Как в Windows", BTN),
-    (BACK_TO_LIST, "BUTTON", "К профилям", BTN),
-    (FOOT, "STATIC", "", LABEL),
-    (NOTE, "STATIC", "", LABEL),
-    (RUN, "BUTTON", "Запустить профиль", BTN),
-    (33, "BUTTON", "Отмена", BTN),
-    (SAVE, "BUTTON", "Сохранить", BTN),
+    (THEME_LABEL, "STATIC", ("Тема", "Theme"), LABEL),
+    (THEME, "BUTTON", ("Как в Windows", "Windows default"), BTN),
+    (
+        LANGUAGE_LABEL,
+        "STATIC",
+        ("Язык интерфейса", "Interface language"),
+        LABEL,
+    ),
+    (LANGUAGE_VALUE, "BUTTON", ("Русский", "Russian"), BTN),
+    (
+        BACK_TO_LIST,
+        "BUTTON",
+        ("К профилям", "Back to profiles"),
+        BTN,
+    ),
+    (FOOT, "STATIC", ("", ""), LABEL),
+    (NOTE, "STATIC", ("", ""), LABEL),
+    (RUN, "BUTTON", ("Запустить профиль", "Run profile"), BTN),
+    (33, "BUTTON", ("Отмена", "Cancel"), BTN),
+    (SAVE, "BUTTON", ("Сохранить", "Save"), BTN),
 ];
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Page {
@@ -208,6 +289,16 @@ fn side_width(width: i32) -> i32 {
     (width / 4).clamp(170, 258)
 }
 fn app_count(n: usize) -> String {
+    if language() == Language::English {
+        return format!(
+            "{n} {}",
+            if n == 1 {
+                "application"
+            } else {
+                "applications"
+            }
+        );
+    }
     let word = match (n % 10, n % 100) {
         (1, 11) | (2..=4, 12..=14) => "приложений",
         (1, _) => "приложение",
@@ -362,7 +453,12 @@ impl State {
         let message = self
             .load_error
             .as_ref()
-            .map(|e| format!("Исходный файл не изменён: {e}"))
+            .map(|e| {
+                trf!(
+                    "Исходный файл не изменён: {e}",
+                    "The original file was kept: {e}"
+                )
+            })
             .unwrap_or_else(|| s.to_owned());
         self.status = message;
         if self.ready {
@@ -376,10 +472,10 @@ impl State {
     pub(super) unsafe fn init_ui(&mut self) {
         let inst = GetModuleHandleW(null());
         for &(id, class, title, style) in CONTROLS {
-            CreateWindowExW(
+            let control = CreateWindowExW(
                 0,
                 w(class).as_ptr(),
-                w(title).as_ptr(),
+                w(localize(title)).as_ptr(),
                 WS_CHILD | style,
                 0,
                 0,
@@ -390,6 +486,9 @@ impl State {
                 inst,
                 null(),
             );
+            if class == "BUTTON" && id != GENERAL && !control.is_null() {
+                attach_button_hover(control);
+            }
         }
         self.list(NAME, EM_SETLIMITTEXT, MAX_LABEL_CHARS * 2, 0);
         windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
@@ -509,16 +608,28 @@ impl State {
             // These are DIPs; they scale with the drawing font.
             let badge = 159;
             let add = 191;
-            let title_width = area - badge - 87;
+            let button_size = 32;
+            let button_top = 24;
+            let button_gap = 10;
+            let menu_left = x + area - button_size;
+            let primary_left = menu_left - button_gap - badge;
+            let icon_left = primary_left - button_gap - button_size;
+            let title_width = icon_left - x - 5;
             if rename {
                 pos(NAME_FRAME, x, 20, title_width, 41);
                 pos(NAME, x + 10, 31, title_width - 20, 20);
             } else {
                 pos(TITLE, x, 20, title_width, 41);
             }
-            pos(PROFILE_ICON, x + title_width + 5, 24, 32, 32);
-            pos(PRIMARY, width - 27 - badge - 39, 27, badge, 24);
-            pos(MORE, width - 56, 24, 29, 29);
+            pos(
+                PROFILE_ICON,
+                icon_left,
+                button_top,
+                button_size,
+                button_size,
+            );
+            pos(PRIMARY, primary_left, button_top, badge, button_size);
+            pos(MORE, menu_left, button_top, button_size, button_size);
             pos(DESC, x, 63, area, 24);
             pos(SECTION, x, 106, area - add - 12, 34);
             pos(ADD_APP, width - 27 - add, 106, add, 34);
@@ -550,15 +661,17 @@ impl State {
             pos(TITLE, x, 20, area, 46);
             pos(DESC, x, 69, area, 24);
             pos(SECTION, x, 106, area, 24);
-            pos(AUTOSTART_LABEL, x, 142, area - 98, 68);
-            pos(STARTUP, width - 125, 142, 98, 68);
-            pos(PLACE, x, 210, area - 172, 65);
-            pos(PLACE_VALUE, width - 199, 210, 172, 65);
-            pos(APPEARANCE, x, 289, area, 26);
-            pos(THEME_LABEL, x, 326, area - 152, 64);
-            pos(THEME, width - 179, 326, 152, 64);
-            if foot >= 427 {
-                pos(GENERAL_HINT, x, 398, area, 24);
+            pos(AUTOSTART_LABEL, x, 136, area - 98, 62);
+            pos(STARTUP, width - 125, 136, 98, 62);
+            pos(PLACE, x, 198, area - 172, 62);
+            pos(PLACE_VALUE, width - 199, 198, 172, 62);
+            pos(APPEARANCE, x, 268, area, 26);
+            pos(THEME_LABEL, x, 300, area - 152, 56);
+            pos(THEME, width - 179, 300, 152, 56);
+            pos(LANGUAGE_LABEL, x, 356, area - 152, 50);
+            pos(LANGUAGE_VALUE, width - 179, 356, 152, 50);
+            if foot >= 436 {
+                pos(GENERAL_HINT, x, 412, area, 24);
             }
             pos(33, width - 224, height - 48, 86, 34);
             pos(SAVE, width - 130, height - 48, 106, 34);
@@ -634,7 +747,7 @@ impl State {
                 p.name,
                 app_count(p.apps.len()),
                 if self.draft.primary == Some(p.id) {
-                    "Основной"
+                    tr!("Основной", "Main")
                 } else {
                     ""
                 }
@@ -700,8 +813,11 @@ impl State {
         CURRENT_PROFILE_ICON.set(p.map_or(ProfileIcon::Default, |p| p.icon));
         let (title, desc, section, hint) = match page {
             Page::General => (
-                "Общие настройки",
-                "Запуск AppLauncher и внешний вид.",
+                tr!("Общие настройки", "General settings"),
+                tr!(
+                    "Запуск AppLauncher и внешний вид.",
+                    "Startup and appearance."
+                ),
                 "WINDOWS".to_string(),
                 "",
             ),
@@ -709,23 +825,39 @@ impl State {
                 if let Some(p) = p {
                     (
                         p.name.as_str(),
-                        "Приложения запускаются сверху вниз, без пауз.",
-                        format!("ПОРЯДОК ЗАПУСКА  /  {}", p.apps.len()),
-                        "Перетащите строку за ручку или используйте стрелки.",
+                        tr!(
+                            "Приложения запускаются сверху вниз, без пауз.",
+                            "Applications launch in order without delays."
+                        ),
+                        trf!(
+                            "ПОРЯДОК ЗАПУСКА  /  {}",
+                            "LAUNCH ORDER  /  {}",
+                            p.apps.len()
+                        ),
+                        tr!(
+                            "Перетащите строку за ручку или используйте стрелки.",
+                            "Drag a row by its handle or use the arrow buttons."
+                        ),
                     )
                 } else if !editable {
                     (
-                        "Настройки недоступны",
-                        "Не удалось прочитать конфигурацию. Исходный файл не изменён.",
+                        tr!("Настройки недоступны", "Settings unavailable"),
+                        tr!(
+                            "Не удалось прочитать конфигурацию. Исходный файл не изменён.",
+                            "Could not read the configuration. The original file was kept."
+                        ),
                         String::new(),
-                        "Исправьте файл настроек и перезапустите AppLauncher.",
+                        tr!(
+                            "Исправьте файл настроек и перезапустите AppLauncher.",
+                            "Fix the configuration file and restart AppLauncher."
+                        ),
                     )
                 } else {
                     (
-                        "Начните с первого профиля",
-                        "Профиль объединяет приложения, которые вы открываете вместе.",
+                        tr!("Начните с первого профиля", "Create your first profile"),
+                        tr!("Профиль объединяет приложения, которые вы открываете вместе.", "A profile groups the applications you open together."),
                         String::new(),
-                        "Создайте профиль, добавьте приложения и расставьте их в нужном порядке.",
+                        tr!("Создайте профиль, добавьте приложения и расставьте их в нужном порядке.", "Create a profile, add applications, and arrange them in order."),
                     )
                 }
             }
@@ -734,9 +866,12 @@ impl State {
             (TITLE, title),
             (
                 PROFILE_ICON,
-                &format!(
+                &trf!(
                     "Иконка профиля — {}",
-                    profile_icons::CHOICES[profile_icons::index(CURRENT_PROFILE_ICON.get())].1,
+                    "Profile icon — {}",
+                    localize(
+                        profile_icons::CHOICES[profile_icons::index(CURRENT_PROFILE_ICON.get())].1
+                    ),
                 ),
             ),
             (DESC, desc),
@@ -745,35 +880,49 @@ impl State {
             (
                 FOOT,
                 if page == Page::General {
-                    "Изменения вступят в силу после сохранения"
+                    tr!(
+                        "Изменения вступят в силу после сохранения",
+                        "Save to apply your changes"
+                    )
                 } else if self.draft.startup {
-                    "Автозапуск AppLauncher · только значок"
+                    tr!(
+                        "Автозапуск AppLauncher · только значок",
+                        "AppLauncher starts at sign-in · icon only"
+                    )
                 } else {
-                    "Автозапуск выключен"
+                    tr!("Автозапуск выключен", "Start at sign-in is off")
                 },
             ),
             (
                 PRIMARY,
                 if p.is_some_and(|p| Some(p.id) == self.draft.primary) {
-                    PRIMARY_LABEL
+                    localize(PRIMARY_LABEL)
                 } else {
-                    MAKE_PRIMARY_LABEL
+                    localize(MAKE_PRIMARY_LABEL)
                 },
             ),
             (
                 STARTUP,
                 if self.draft.startup {
-                    "Автозапуск включён"
+                    tr!("Автозапуск включён", "Start at sign-in is on")
                 } else {
-                    "Автозапуск выключен"
+                    tr!("Автозапуск выключен", "Start at sign-in is off")
                 },
             ),
             (
                 THEME,
                 match self.draft.theme {
-                    Theme::System => "Как в Windows",
-                    Theme::Dark => "Тёмная",
-                    Theme::Light => "Светлая",
+                    Theme::System => tr!("Как в Windows", "Windows default"),
+                    Theme::Dark => tr!("Тёмная", "Dark"),
+                    Theme::Light => tr!("Светлая", "Light"),
+                },
+            ),
+            (
+                LANGUAGE_VALUE,
+                if self.draft.language == Language::Russian {
+                    LANGUAGES[0].1
+                } else {
+                    LANGUAGES[1].1
                 },
             ),
             (
@@ -781,14 +930,14 @@ impl State {
                 PLACEMENTS
                     .iter()
                     .find(|(position, _)| *position == self.draft.widget_placement)
-                    .map_or("Справа", |(_, label)| label),
+                    .map_or(tr!("Справа", "Right"), |(_, label)| localize(*label)),
             ),
             (
                 EMPTY,
                 if editable {
-                    "Профилей пока нет"
+                    tr!("Профилей пока нет", "No profiles yet")
                 } else {
-                    "Редактирование недоступно"
+                    tr!("Редактирование недоступно", "Editing unavailable")
                 },
             ),
         ] {
@@ -798,7 +947,13 @@ impl State {
             self.label(NAME, p.map_or("", |p| &p.name));
         }
         if let Some(err) = &self.load_error {
-            self.label(NOTE, &format!("Исходный файл не изменён: {err}"));
+            self.label(
+                NOTE,
+                &trf!(
+                    "Исходный файл не изменён: {err}",
+                    "The original file was kept: {err}"
+                ),
+            );
         }
         for id in [
             ADD_PROFILE,
@@ -807,6 +962,7 @@ impl State {
             STARTUP,
             PLACE_VALUE,
             THEME,
+            LANGUAGE_VALUE,
             SAVE,
             MORE,
             PROFILE_ICON,
@@ -852,7 +1008,14 @@ impl State {
         self.refresh();
     }
     pub(super) unsafe fn may_close(&self) -> bool {
-        self.config == self.draft || confirm(self.host, "Отменить несохранённые изменения?")
+        self.config == self.draft
+            || confirm(
+                self.host,
+                tr!(
+                    "Отменить несохранённые изменения?",
+                    "Discard unsaved changes?"
+                ),
+            )
     }
     pub(super) unsafe fn set_widget_placement(&mut self, placement: WidgetPlacement) {
         if self.load_error.is_some() {
@@ -877,50 +1040,72 @@ impl State {
     }
     unsafe fn save(&mut self) {
         if self.load_error.is_some() {
-            error(self.host,&format!("Исходные настройки сохранены. Исправьте или переместите файл и перезапустите AppLauncher:\n{}",self.path.display()));
+            error(self.host,&trf!("Исходные настройки сохранены. Исправьте или переместите файл и перезапустите AppLauncher:\n{}", "The original settings were kept. Fix or move the file and restart AppLauncher:\n{}",self.path.display()));
             return;
         }
         if let Err(e) = self.draft.validate() {
             error(self.host, &e);
             return;
         }
-        let startup_changed = self.config.startup != self.draft.startup;
+        use launch::{StartupChange, StartupError};
+        let enabled = self.draft.startup;
+        let change = if self.config.startup == enabled {
+            StartupChange::Reconcile
+        } else {
+            match launch::check_startup_change(enabled, StartupChange::Explicit) {
+                Ok(()) => StartupChange::Explicit,
+                Err(StartupError::OtherCopy) => {
+                    let question = if enabled {
+                        tr!("Автозапуск настроен для другой копии AppLauncher. Заменить её этой копией?", "Another copy of AppLauncher starts at sign-in. Replace it with this copy?")
+                    } else {
+                        tr!("Автозапуск настроен для другой копии AppLauncher. Удалить её запись автозапуска?", "Another copy of AppLauncher starts at sign-in. Remove its startup entry?")
+                    };
+                    if !confirm(self.host, question) {
+                        self.draft.startup = self.config.startup;
+                        self.refresh();
+                        self.set_status(tr!(
+                            "Автозапуск не изменён. Остальные правки можно сохранить.",
+                            "Startup settings were kept. You can still save the other changes."
+                        ));
+                        return;
+                    }
+                    StartupChange::Confirmed
+                }
+                Err(message) => {
+                    error(self.host, &message.to_string());
+                    return;
+                }
+            }
+        };
         if let Err(e) = save_config_if_current(&self.path, &self.config, &self.draft) {
             error(self.host, &e);
             return;
         }
         let placement_changed = self.config.widget_placement != self.draft.widget_placement;
+        let language_changed = self.config.language != self.draft.language;
         self.config = self.draft.clone();
+        if language_changed {
+            set_language(self.config.language);
+            SetWindowTextW(self.host, w(localize(EDITOR_TITLE)).as_ptr());
+            for &(id, class, title, _) in CONTROLS {
+                if class != "EDIT" && !title.0.is_empty() {
+                    self.label(id, localize(title));
+                }
+            }
+            surface::close();
+            about::refresh_language();
+        }
         if placement_changed {
             request_recheck();
         }
         self.refresh();
-        let enabled = self.config.startup;
-        let change = if startup_changed {
-            launch::StartupChange::Explicit
-        } else {
-            launch::StartupChange::Reconcile
-        };
-        let result = launch::startup(enabled, change);
-        let result = if startup_changed && result == Err(launch::StartupError::OtherCopy) {
-            let question = if enabled {
-                "Автозапуск настроен для другой копии AppLauncher. Заменить её этой копией?"
-            } else {
-                "Автозапуск настроен для другой копии AppLauncher. Удалить её запись автозапуска?"
-            };
-            if confirm(self.host, question) {
-                launch::startup(enabled, launch::StartupChange::Confirmed)
-            } else {
-                self.set_status("Настройки сохранены. Существующая запись автозапуска сохранена.");
-                return;
-            }
-        } else {
-            result
-        };
-        match result {
-            Ok(()) => self.set_status("Настройки сохранены."),
+        match launch::startup(enabled, change) {
+            Ok(()) => self.set_status(tr!("Настройки сохранены.", "Settings saved.")),
             Err(message) => {
-                self.set_status("Настройки сохранены. Автозапуск не обновлён.");
+                self.set_status(tr!(
+                    "Настройки сохранены. Автозапуск не обновлён.",
+                    "Settings saved. Could not update startup."
+                ));
                 error(self.host, &message.to_string());
             }
         }
@@ -999,13 +1184,16 @@ impl State {
             }
             ADD_PROFILE | NEW_PROFILE => {
                 if self.draft.profiles.len() >= 128 {
-                    error(self.host, "Достигнут предел профилей.");
+                    error(
+                        self.host,
+                        tr!("Достигнут предел профилей.", "Profile limit reached."),
+                    );
                     return;
                 }
                 let id = next_profile_id(&self.config, &self.draft);
                 self.draft.profiles.push(Profile {
                     id,
-                    name: format!("Профиль {id}"),
+                    name: trf!("Профиль {id}", "Profile {id}"),
                     apps: vec![],
                     icon: ProfileIcon::Default,
                 });
@@ -1025,12 +1213,12 @@ impl State {
                 };
                 let items = profile_icons::CHOICES.map(|(icon, name, glyph)| menu::Item {
                     id: profile_icons::index(icon) + 1,
-                    label: name,
+                    label: localize(name),
                     glyph,
                     checked: icon == profile.icon,
                     enabled: true,
                 });
-                let selected = menu::track(self.host, self.ctl(PROFILE_ICON), &items);
+                let selected = menu::track_icons(self.host, self.ctl(PROFILE_ICON), &items);
                 if let Some((icon, ..)) = selected
                     .checked_sub(1)
                     .and_then(|i| profile_icons::CHOICES.get(i))
@@ -1058,12 +1246,12 @@ impl State {
                     self.host,
                     self.ctl(MORE),
                     &[
-                        menu::Item::new(60, "Переименовать"),
+                        menu::Item::new(60, tr!("Переименовать", "Rename")),
                         menu::Item {
                             enabled: nonprimary,
-                            ..menu::Item::new(PRIMARY, "Сделать основным")
+                            ..menu::Item::new(PRIMARY, tr!("Сделать основным", "Set as main"))
                         },
-                        menu::Item::new(15, "Удалить профиль"),
+                        menu::Item::new(15, tr!("Удалить профиль", "Delete profile")),
                     ],
                 ) {
                     60 => self.rename(),
@@ -1074,13 +1262,18 @@ impl State {
             }
             15 => {
                 if let Some(selected) = self.draft.profiles.get(self.sel) {
-                    let mut message = String::from(
+                    let mut message = String::from(tr!(
                         "Удалить профиль из списка? Изменение вступит в силу после сохранения.",
-                    );
+                        "Remove this profile from the list? Save to apply the change."
+                    ));
                     if self.draft.primary == Some(selected.id) {
                         if let Some(next) = self.draft.profiles.iter().find(|p| p.id != selected.id)
                         {
-                            message.push_str(&format!("\nНовым основным станет «{}».", next.name));
+                            message.push_str(&trf!(
+                                "\nНовым основным станет «{}».",
+                                "\n“{}” will become the main profile.",
+                                next.name
+                            ));
                         }
                     }
                     if !confirm(self.host, &message) {
@@ -1103,8 +1296,14 @@ impl State {
                 PostMessageW(self.host, ADD_APPLICATION, 0, 0);
             }
             ROW_MINUS if event != 2 => {
-                if self.actions_menu(ROW_MINUS, &[(ROW_MINUS, "Убрать из профиля", true)])
-                    == ROW_MINUS
+                if self.actions_menu(
+                    ROW_MINUS,
+                    &[(
+                        ROW_MINUS,
+                        tr!("Убрать из профиля", "Remove from profile"),
+                        true,
+                    )],
+                ) == ROW_MINUS
                 {
                     self.command(ROW_MINUS, 2);
                 }
@@ -1151,7 +1350,7 @@ impl State {
             PLACE_VALUE => {
                 let items = std::array::from_fn::<_, { PLACEMENTS.len() }, _>(|i| menu::Item {
                     checked: self.draft.widget_placement == PLACEMENTS[i].0,
-                    ..menu::Item::new(64 + i, PLACEMENTS[i].1)
+                    ..menu::Item::new(64 + i, localize(PLACEMENTS[i].1))
                 });
                 let selected = menu::track(self.host, self.ctl(PLACE_VALUE), &items);
                 if let Some((position, _)) =
@@ -1165,9 +1364,9 @@ impl State {
             }
             THEME => {
                 let themes = [
-                    (Theme::System, "Как в Windows"),
-                    (Theme::Dark, "Тёмная"),
-                    (Theme::Light, "Светлая"),
+                    (Theme::System, tr!("Как в Windows", "Windows default")),
+                    (Theme::Dark, tr!("Тёмная", "Dark")),
+                    (Theme::Light, tr!("Светлая", "Light")),
                 ];
                 let items = std::array::from_fn::<_, 3, _>(|i| menu::Item {
                     checked: self.draft.theme == themes[i].0,
@@ -1182,6 +1381,18 @@ impl State {
                 self.apply_theme();
             }
             SAVE => self.save(),
+            LANGUAGE_VALUE => {
+                let items = std::array::from_fn::<_, { LANGUAGES.len() }, _>(|i| menu::Item {
+                    checked: self.draft.language == LANGUAGES[i].0,
+                    ..menu::Item::new(i + 1, LANGUAGES[i].1)
+                });
+                let selected = menu::track(self.host, self.ctl(LANGUAGE_VALUE), &items);
+                if let Some((language, _)) = selected.checked_sub(1).and_then(|i| LANGUAGES.get(i))
+                {
+                    self.draft.language = *language;
+                    self.update_page();
+                }
+            }
             RUN if PAGE.get() == Page::Profiles => {
                 if let Some(id) = self.draft.profiles.get(self.sel).map(|p| p.id) {
                     self.dispatch_saved(id);
@@ -1213,7 +1424,10 @@ pub(super) unsafe fn add_application(owner: HWND) {
         return;
     };
     if count >= 256 {
-        error(owner, "Достигнут предел приложений.");
+        error(
+            owner,
+            tr!("Достигнут предел приложений.", "Application limit reached."),
+        );
         return;
     }
     let previous_focus = GetFocus();

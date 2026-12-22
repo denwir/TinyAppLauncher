@@ -1,6 +1,6 @@
 use applauncher::{
-    load_config, run_profile_with, save_config, save_config_if_current, AppEntry, Config, Profile,
-    ProfileIcon, RunGate, Theme, WidgetPlacement,
+    load_config, run_profile_with, save_config, save_config_if_current, valid_app_path, AppEntry,
+    Config, Profile, ProfileIcon, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -161,13 +161,16 @@ fn stale_editor_draft_preserves_a_valid_external_change() {
 fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
     let tmp = Scratch::new();
     let path = tmp.0.join("config.json");
-    let config = configured();
+    let mut config = configured();
+    config.language = applauncher::Language::English;
+    config.profiles[1].icon = ProfileIcon::Calendar;
     save_config(&path, &config).expect("save valid profile collection");
     let actual = load_config(&path).expect("load previously saved profiles");
 
     assert_eq!((actual.version, actual.primary), (config.version, Some(7)));
     assert!(actual.startup);
     assert_eq!(actual.theme, Theme::Light);
+    assert_eq!(actual.language, applauncher::Language::English);
     assert_eq!(actual.widget_placement, WidgetPlacement::BeforeIcons);
     assert_eq!(actual.profiles.len(), 2);
     assert_eq!(actual.profiles[0].id, 7);
@@ -181,6 +184,23 @@ fn round_trip_preserves_primary_profiles_order_and_unicode_paths() {
             assert_eq!(original.path, restored.path);
         }
     }
+}
+
+#[test]
+fn russian_configuration_keeps_the_older_json_shape() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let mut config = configured();
+    config.language = applauncher::Language::English;
+    save_config(&path, &config).unwrap();
+    config.language = applauncher::Language::Russian;
+    save_config(&path, &config).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("language").is_none());
+    assert_eq!(
+        load_config(&path).unwrap().language,
+        applauncher::Language::Russian
+    );
 }
 
 #[test]
@@ -243,6 +263,23 @@ fn corrupted_config_is_not_rewritten_on_load() {
     assert!(load_config(&path).is_err());
     assert!(save_config(&path, &configured()).is_err());
     assert_eq!(fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
+fn absolute_exe_and_lnk_paths_are_accepted() {
+    for ok in [
+        r"C:\a\b.exe",
+        r"C:\a\b.lnk",
+        r"C:/a/b.exe",
+        r"C:\Program Files\App Launcher.exe",
+        r"C:\Mixed.CaSe.ExE",
+        r"C:\x\y\z\run.LNK",
+    ] {
+        assert!(
+            valid_app_path(PathBuf::from(ok).as_path()),
+            "rejected valid path: {ok}"
+        );
+    }
 }
 
 #[test]

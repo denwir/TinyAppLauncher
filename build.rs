@@ -6,8 +6,9 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    // Resolve only the standard Windows SDK resource compiler, not arbitrary tools from user data.
-    let ico = fs::canonicalize("assets/AppLauncher.ico").expect("missing approved icon");
+    // Cargo supplies an absolute crate path, so no filesystem canonicalization is needed.
+    let ico =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/AppLauncher.ico");
     let icon_path = ico
         .to_string_lossy()
         .trim_start_matches(r"\\?\")

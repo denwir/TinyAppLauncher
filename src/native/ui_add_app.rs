@@ -3,32 +3,56 @@ use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
-const TITLE_TEXT: &str = "Добавить приложение";
+const TITLE_TEXT: Text = ("Добавить приложение", "Add application");
 const WIDTH: i32 = 560;
 const HEIGHT: i32 = 324;
 const BOX_HEIGHT: i32 = 35;
-const CONTROLS: &[(usize, &str, &str, u32)] = &[
+const CONTROLS: &[(usize, &str, Text, u32)] = &[
     (ADD_TITLE, "STATIC", TITLE_TEXT, LABEL),
     (
         ADD_DESC,
         "STATIC",
-        "Укажите программу или ярлык, который нужно запускать.",
+        (
+            "Укажите программу или ярлык, который нужно запускать.",
+            "Choose the application or shortcut to launch.",
+        ),
         LABEL,
     ),
-    (PATH_LABEL, "STATIC", "Путь к приложению или ярлыку", LABEL),
-    (PATH, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32),
-    (BROWSE, "BUTTON", "Обзор…", BTN),
-    (NAME_LABEL, "STATIC", "Название в списке", LABEL),
-    (APP_NAME, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32),
+    (
+        PATH_LABEL,
+        "STATIC",
+        (
+            "Путь к приложению или ярлыку",
+            "Path to the application or shortcut",
+        ),
+        LABEL,
+    ),
+    (PATH, "EDIT", ("", ""), WS_TABSTOP | ES_AUTOHSCROLL as u32),
+    (BROWSE, "BUTTON", ("Обзор…", "Browse…"), BTN),
+    (
+        NAME_LABEL,
+        "STATIC",
+        ("Название в списке", "Display name"),
+        LABEL,
+    ),
+    (
+        APP_NAME,
+        "EDIT",
+        ("", ""),
+        WS_TABSTOP | ES_AUTOHSCROLL as u32,
+    ),
     (
         ADD_HINT,
         "STATIC",
-        "Новая запись появится в конце списка.",
+        (
+            "Новая запись появится в конце списка.",
+            "The new application will appear at the end of the list.",
+        ),
         LABEL,
     ),
-    (ABORT_APP, "BUTTON", "Отмена", BTN),
-    (COMMIT_APP, "BUTTON", "Добавить", BTN),
-    (ADD_CLOSE, "BUTTON", "Закрыть", BTN),
+    (ABORT_APP, "BUTTON", ("Отмена", "Cancel"), BTN),
+    (COMMIT_APP, "BUTTON", ("Добавить", "Add"), BTN),
+    (ADD_CLOSE, "BUTTON", ("Закрыть", "Close"), BTN),
 ];
 
 #[repr(C, align(4))]
@@ -192,10 +216,13 @@ unsafe fn layout(h: HWND, data: &Dialog) {
 
 unsafe fn pick(owner: HWND) -> Option<AppEntry> {
     let mut buf = vec![0u16; 32768];
-    let filter: Vec<u16> = "Приложения (*.exe; *.lnk)\0*.exe;*.lnk\0\0"
-        .encode_utf16()
-        .collect();
-    let title = w(TITLE_TEXT);
+    let filter: Vec<u16> = tr!(
+        "Приложения (*.exe; *.lnk)\0*.exe;*.lnk\0\0",
+        "Applications (*.exe; *.lnk)\0*.exe;*.lnk\0\0"
+    )
+    .encode_utf16()
+    .collect();
+    let title = w(localize(TITLE_TEXT));
     let mut of: OPENFILENAMEW = std::mem::zeroed();
     of.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     of.hwndOwner = owner;
@@ -213,7 +240,10 @@ unsafe fn pick(owner: HWND) -> Option<AppEntry> {
         if code != 0 {
             error(
                 owner,
-                &format!("Не удалось открыть диалог выбора файла (0x{code:X})."),
+                &trf!(
+                    "Не удалось открыть диалог выбора файла (0x{code:X}).",
+                    "Could not open the file picker (0x{code:X})."
+                ),
             );
         }
         return None;
@@ -221,7 +251,13 @@ unsafe fn pick(owner: HWND) -> Option<AppEntry> {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..end]));
     if !valid_app_path(&path) {
-        error(owner, "Выберите локальный файл EXE или LNK.");
+        error(
+            owner,
+            tr!(
+                "Выберите локальный файл EXE или LNK.",
+                "Choose a local EXE or LNK file."
+            ),
+        );
         return None;
     }
     let name = path.file_stem()?.to_string_lossy().into_owned();
@@ -232,12 +268,12 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, lp);
         let data = &*(lp as *const Dialog);
-        SetWindowTextW(h, w(TITLE_TEXT).as_ptr());
+        SetWindowTextW(h, w(localize(TITLE_TEXT)).as_ptr());
         for &(id, class, title, style) in CONTROLS {
             let child = CreateWindowExW(
                 0,
                 w(class).as_ptr(),
-                w(title).as_ptr(),
+                w(localize(title)).as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
                 0,
                 0,
@@ -251,6 +287,9 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if child.is_null() {
                 EndDialog(h, -1);
                 return 1;
+            }
+            if class == "BUTTON" {
+                attach_button_hover(child);
             }
         }
         SendDlgItemMessageW(h, PATH as i32, EM_SETLIMITTEXT, 32766, 0);
@@ -330,14 +369,23 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let name = name.trim();
                     let path = PathBuf::from(text(GetDlgItem(h, PATH as i32)).trim());
                     let invalid = if !valid_app_path(&path) {
-                        Some((PATH, "Выберите локальный абсолютный путь к EXE или LNK."))
+                        Some((
+                            PATH,
+                            tr!(
+                                "Выберите локальный абсолютный путь к EXE или LNK.",
+                                "Choose an absolute local path to an EXE or LNK file."
+                            ),
+                        ))
                     } else if name.is_empty()
                         || name.chars().count() > MAX_LABEL_CHARS
                         || name.chars().any(char::is_control)
                     {
                         Some((
                             APP_NAME,
-                            "Укажите название приложения длиной от 1 до 160 символов.",
+                            tr!(
+                                "Укажите название приложения длиной от 1 до 160 символов.",
+                                "Enter an application name between 1 and 160 characters."
+                            ),
                         ))
                     } else {
                         None
@@ -417,7 +465,13 @@ pub(super) unsafe fn show(owner: HWND) -> Option<AppEntry> {
         if !scrim.is_null() {
             DestroyWindow(scrim);
         }
-        error(owner, "Не удалось открыть окно добавления приложения.");
+        error(
+            owner,
+            tr!(
+                "Не удалось открыть окно добавления приложения.",
+                "Could not open the Add application window."
+            ),
+        );
         return None;
     }
 
@@ -454,7 +508,13 @@ pub(super) unsafe fn show(owner: HWND) -> Option<AppEntry> {
         DeleteObject(font);
     }
     if result == -1 {
-        error(owner, "Не удалось открыть окно добавления приложения.");
+        error(
+            owner,
+            tr!(
+                "Не удалось открыть окно добавления приложения.",
+                "Could not open the Add application window."
+            ),
+        );
     }
     data.result.into_inner()
 }
