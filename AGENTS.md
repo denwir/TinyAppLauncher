@@ -10,6 +10,13 @@ The AppLauncher Rust crate is at the repository root. Start with `README.md` for
 
 ## Build and verification
 
+### Reuse Cargo build directories
+
+- Use the repository root's standard `target/debug` and `target/release` for routine builds; do not create a new Cargo target directory for each change, timestamp, or QA run. Preserve Cargo's build cache.
+- Keep source worktrees outside `target`. When an isolated source worktree is necessary, point Cargo at the same fixed build cache in the main checkout for that invocation only, and serialize builds that use it (do not change global environment variables).
+- For native manual QA, reuse `target/qa` in the main checkout for a separate portable copy and its isolated configuration. Never reuse the installed app's configuration, overwrite a running executable, or run destructive cleanup automatically. Before reusing QA, verify that no QA process is running. Put explicitly requested archival release packages outside Cargo's build cache.
+- On Windows, check the exact QA executable with icacls. If it has Low integrity, do not claim taskbar acceptance or change Windows integrity policy. Deliver a verified ZIP; the user can extract it as a new file from their normal Explorer session. Reuse the standard Cargo cache and QA package path.
+
 Run these commands from the repository root with stable Rust, Windows x64 MSVC, and the Windows SDK. Check that the release build can find `rc.exe` so it embeds the Explorer icon. The Windows workflow in `.github/workflows/windows-ci.yml` runs the same checks.
 
 ```powershell
