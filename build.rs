@@ -4,6 +4,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-env-changed=PATH");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Resolve only the standard Windows SDK resource compiler, not arbitrary tools from user data.
     let ico = fs::canonicalize("assets/AppLauncher.ico").expect("missing approved icon");
@@ -27,6 +28,7 @@ fn main() {
             println!("cargo:warning=rc.exe not found; in-window icon remains embedded, Explorer icon unavailable");
         }
     } else {
+        println!("cargo:rerun-if-env-changed=WINDRES");
         let obj = out.join("AppLauncher.o");
         let compiler =
             env::var_os("WINDRES").unwrap_or_else(|| "x86_64-w64-mingw32-windres".into());

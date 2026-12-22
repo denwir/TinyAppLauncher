@@ -87,8 +87,9 @@ impl Default for Config {
     }
 }
 pub const MAX_BYTES: u64 = 1024 * 1024;
+pub const MAX_LABEL_CHARS: usize = 160;
 fn label(s: &str) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= 160 && !s.chars().any(char::is_control)
+    !s.trim().is_empty() && s.chars().count() <= MAX_LABEL_CHARS && !s.chars().any(char::is_control)
 }
 pub fn valid_app_path(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return false };
@@ -158,12 +159,16 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     Ok(c)
 }
 static NONCE: AtomicU64 = AtomicU64::new(1);
+pub fn save_config_if_current(path: &Path, expected: &Config, next: &Config) -> Result<(), String> {
+    save_config_checked(path, next, Some(expected))
+}
+
 pub fn save_config(path: &Path, c: &Config) -> Result<(), String> {
+    save_config_checked(path, c, None)
+}
+
+fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Result<(), String> {
     c.validate()?;
-    // Refuse to overwrite unknown versions or corrupt data, including modifications by another program.
-    if path.exists() {
-        load_config(path)?;
-    }
     let data = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     if data.len() as u64 > MAX_BYTES {
         return Err("Слишком большой файл настроек".into());
@@ -185,16 +190,25 @@ pub fn save_config(path: &Path, c: &Config) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     };
-    let r = (|| {
-        f.write_all(&data)?;
-        f.sync_all()?;
+    let r = (|| -> Result<(), String> {
+        f.write_all(&data).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
-        replace(&tmp, path)
+        // Check the disk snapshot just before replacement. The launcher
+        // serializes its own edits; external writers do not share its lock.
+        let current = load_config(path)?;
+        if expected.is_some_and(|expected| *expected != current) {
+            return Err(
+                "Настройки изменились на диске. Завершите AppLauncher через «Выход» и запустите снова, чтобы перечитать файл."
+                    .into(),
+            );
+        }
+        replace(&tmp, path).map_err(|e| e.to_string())
     })();
     if r.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    r.map_err(|e| e.to_string())
+    r
 }
 #[cfg(not(windows))]
 fn replace(a: &Path, b: &Path) -> std::io::Result<()> {
@@ -209,6 +223,7 @@ fn replace(a: &Path, b: &Path) -> std::io::Result<()> {
     }
     let a: Vec<_> = a.as_os_str().encode_wide().chain([0]).collect();
     let b: Vec<_> = b.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: Both UTF-16 paths are terminated and live through the synchronous call.
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1 | 8) } == 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -250,10 +265,6 @@ impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.0 .0.store(false, Ordering::Release)
     }
-}
-pub fn background_only(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
-    let mut a = args.into_iter();
-    a.next().is_some_and(|s| s.as_ref() == "--background") && a.next().is_none()
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {

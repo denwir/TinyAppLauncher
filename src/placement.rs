@@ -73,10 +73,10 @@ unsafe fn popup_passes_mouse(hwnd: HWND) -> bool {
         && alpha == 0
 }
 
-unsafe fn popup_bounds(hwnd: HWND, shell: HWND, panel: Rect) -> Option<Rect> {
+unsafe fn popup_bounds(hwnd: HWND, shell: HWND, panel: Rect, owner_pid: u32) -> Option<Rect> {
     if hwnd == GetShellWindow()
         || hwnd == GetDesktopWindow()
-        || pid(hwnd) == GetCurrentProcessId()
+        || pid(hwnd) == owner_pid
         || IsWindowVisible(hwnd) == 0
         || IsIconic(hwnd) != 0
         || GetAncestor(hwnd, GA_ROOT) != hwnd
@@ -144,13 +144,21 @@ pub(crate) unsafe fn overlay_bounds(hwnd: HWND, shell: HWND, panel: Rect) -> Opt
     if foreign_taskbar_child(hwnd, shell) {
         return foreign_child_bounds(hwnd, shell, panel);
     }
-    let bounds = popup_bounds(hwnd, shell, panel)?;
+    let bounds = popup_bounds(hwnd, shell, panel, GetCurrentProcessId())?;
     windows_above(shell)
         .is_none_or(|above| above.contains(&(hwnd as isize)))
         .then_some(bounds)
 }
 
 pub(crate) unsafe fn panel_overlays(shell: HWND, panel: Rect) -> Option<Vec<(isize, Rect)>> {
+    panel_overlays_for(shell, panel, GetCurrentProcessId())
+}
+
+unsafe fn panel_overlays_for(
+    shell: HWND,
+    panel: Rect,
+    owner_pid: u32,
+) -> Option<Vec<(isize, Rect)>> {
     struct Scan {
         shell: HWND,
         panel: Rect,
@@ -168,7 +176,9 @@ pub(crate) unsafe fn panel_overlays(shell: HWND, panel: Rect) -> Option<Vec<(isi
         panel,
         found: windows_above(shell)?
             .into_iter()
-            .filter_map(|h| popup_bounds(h as HWND, shell, panel).map(|bounds| (h, bounds)))
+            .filter_map(|h| {
+                popup_bounds(h as HWND, shell, panel, owner_pid).map(|bounds| (h, bounds))
+            })
             .collect(),
     };
     EnumChildWindows(shell, Some(visit), (&mut scan as *mut Scan) as LPARAM);
@@ -216,13 +226,13 @@ pub(crate) fn slot_padding(dpi: i32) -> i32 {
     (6 * dpi + 48) / 96
 }
 
-pub(crate) fn probe(placement: WidgetPlacement) -> Proof {
+pub(crate) fn probe_for(placement: WidgetPlacement, owner_pid: u32) -> Proof {
     unsafe {
         if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
             return Err("com");
         }
         let mut reason = "shell";
-        let result = inspect(placement, &mut reason);
+        let result = inspect(placement, &mut reason, owner_pid);
         CoUninitialize();
         result
             .map(|(b, dpi)| ((b.left, b.top, b.right - b.left, b.bottom - b.top), dpi))
@@ -346,7 +356,11 @@ fn reserves_bottom_strip(panel: Rect, monitor: &MONITORINFO) -> bool {
             })
 }
 
-unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Option<(Rect, i32)> {
+unsafe fn inspect(
+    placement: WidgetPlacement,
+    reason: &mut &'static str,
+    owner_pid: u32,
+) -> Option<(Rect, i32)> {
     let shell = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     let explorer_pid = pid(shell);
     if shell.is_null()
@@ -451,7 +465,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
     let mut buttons = Vec::new();
     let walker = ui.RawViewWalker().ok()?;
     *reason = "native-windows";
-    let mut occupied: Vec<_> = panel_overlays(shell, panel)?
+    let mut occupied: Vec<_> = panel_overlays_for(shell, panel, owner_pid)?
         .into_iter()
         .map(|(_, b)| b)
         .collect();
@@ -732,7 +746,7 @@ unsafe fn inspect(placement: WidgetPlacement, reason: &mut &'static str) -> Opti
         || winrect(shell)? != panel
         || winrect(tray_hwnd)? != tray
         || (position_unavailable && !reserves_bottom_strip(panel, &taskbar_monitor(shell)?))
-        || panel_overlays(shell, panel)?
+        || panel_overlays_for(shell, panel, owner_pid)?
             .iter()
             .any(|(_, b)| b.intersects(padded))
     {

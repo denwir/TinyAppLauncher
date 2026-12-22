@@ -1,39 +1,30 @@
 use applauncher::{valid_app_path, AppEntry};
 use std::{
-    ffi::c_void,
     io,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
 };
-use windows_sys::{
-    core::GUID,
+use windows::{
+    core::{Interface, PCWSTR},
     Win32::{
-        Foundation::{ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND},
-        System::{Com::*, Registry::*},
-        UI::{
-            Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
-            WindowsAndMessaging::SW_SHOWNORMAL,
-        },
+        System::Com::{CoCreateInstance as create_com_instance, IPersistFile, STGM_READ},
+        UI::Shell::{IShellLinkW, ShellLink},
     },
 };
-type V = *mut c_void;
-unsafe fn entry(p: V, i: usize) -> *const c_void {
-    *(*(p as *const *const *const c_void)).add(i)
-}
-struct Interface(V);
-impl Drop for Interface {
-    fn drop(&mut self) {
-        unsafe {
-            let f: unsafe extern "system" fn(V) -> u32 = std::mem::transmute(entry(self.0, 2));
-            f(self.0);
-        }
-    }
-}
+use windows_sys::Win32::{
+    Foundation::{ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND},
+    System::{Com::*, Registry::*},
+    UI::{
+        Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    },
+};
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
+        // SAFETY: Each guard follows a successful initialization on this thread.
         unsafe { CoUninitialize() }
     }
 }
@@ -52,52 +43,35 @@ fn text(b: &[u16]) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 fn shortcut(path: &Path) -> Result<(PathBuf, String, Option<PathBuf>), String> {
-    const CLS: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
-    const LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
-    const PERSIST: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    // SAFETY: COM interfaces live and drop inside this apartment. The path is
+    // terminated, and each getter receives a writable buffer for its call.
     unsafe {
         check(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32))?;
         let _apt = Apartment;
-        let mut link = null_mut();
-        check(CoCreateInstance(
-            &CLS,
-            null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &LINK,
-            &mut link,
-        ))?;
-        let link = Interface(link);
-        let query: unsafe extern "system" fn(V, *const GUID, *mut V) -> i32 =
-            std::mem::transmute(entry(link.0, 0));
-        let mut persist = null_mut();
-        check(query(link.0, &PERSIST, &mut persist))?;
-        let persist = Interface(persist);
-        let load: unsafe extern "system" fn(V, *const u16, u32) -> i32 =
-            std::mem::transmute(entry(persist.0, 5));
-        check(load(persist.0, wide(path).as_ptr(), 0))?;
-        let get_path: unsafe extern "system" fn(V, *mut u16, i32, V, u32) -> i32 =
-            std::mem::transmute(entry(link.0, 3));
+        let link: IShellLinkW = create_com_instance(
+            &ShellLink,
+            None,
+            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|e| e.to_string())?;
+        let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+        let path = wide(path);
+        persist
+            .Load(PCWSTR(path.as_ptr()), STGM_READ)
+            .map_err(|e| e.to_string())?;
         let mut buf = vec![0u16; 32768];
-        check(get_path(
-            link.0,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            null_mut(),
-            0,
-        ))?;
+        link.GetPath(&mut buf, null_mut(), 0)
+            .map_err(|e| e.to_string())?;
         let target = PathBuf::from(text(&buf)?);
         if !is_exe(&target) {
             return Err("Ярлык должен указывать на локальный EXE".into());
         }
-        let get: unsafe extern "system" fn(V, *mut u16, i32) -> i32 =
-            std::mem::transmute(entry(link.0, 10));
         buf.fill(0);
-        check(get(link.0, buf.as_mut_ptr(), buf.len() as i32))?;
+        link.GetArguments(&mut buf).map_err(|e| e.to_string())?;
         let args = text(&buf)?;
-        let get: unsafe extern "system" fn(V, *mut u16, i32) -> i32 =
-            std::mem::transmute(entry(link.0, 8));
         buf.fill(0);
-        check(get(link.0, buf.as_mut_ptr(), buf.len() as i32))?;
+        link.GetWorkingDirectory(&mut buf)
+            .map_err(|e| e.to_string())?;
         let wd = text(&buf)?;
         let wd = if wd.is_empty() {
             None
@@ -193,36 +167,101 @@ pub fn dispatch(a: &AppEntry) -> Result<(), String> {
     })
 }
 
-pub fn startup(enabled: bool) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupChange {
+    Reconcile,
+    Explicit,
+    Confirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartupError {
+    OtherCopy,
+    Windows(String),
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OtherCopy => {
+                f.write_str("Запись автозапуска принадлежит другой копии AppLauncher.")
+            }
+            Self::Windows(message) => f.write_str(message),
+        }
+    }
+}
+
+fn update_startup(
+    enabled: bool,
+    missing: bool,
+    owned: bool,
+    change: StartupChange,
+) -> Result<bool, StartupError> {
+    if (enabled && owned) || (!enabled && missing) {
+        return Ok(false);
+    }
+    if !missing && !owned && change != StartupChange::Confirmed {
+        return if !enabled && change == StartupChange::Reconcile {
+            Ok(false)
+        } else {
+            Err(StartupError::OtherCopy)
+        };
+    }
+    Ok(true)
+}
+
+pub(super) fn startup(enabled: bool, change: StartupChange) -> Result<(), StartupError> {
     let key = super::w("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let name = super::w("Denwir.AppLauncher");
+    let exe = std::env::current_exe().map_err(|e| StartupError::Windows(e.to_string()))?;
+    let mut command = vec![34u16];
+    command.extend(exe.as_os_str().encode_wide());
+    command.extend(super::w("\" --background"));
+    let mut value = vec![0u16; 32768];
+    let mut size = (value.len() * size_of::<u16>()) as u32;
     unsafe {
         let mut k = null_mut();
+        let e = RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut k);
+        if e != 0 {
+            return Err(StartupError::Windows(format!(
+                "Не удалось открыть ключ автозапуска: {e}"
+            )));
+        }
+        let read = RegGetValueW(
+            k,
+            null(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+        );
+        RegCloseKey(k);
+        let missing = read == ERROR_FILE_NOT_FOUND;
+        if read != 0 && !missing {
+            return Err(StartupError::Windows(format!(
+                "Не удалось прочитать запись автозапуска: {read}"
+            )));
+        }
+        let owned = read == 0 && value.get(..size as usize / 2) == Some(command.as_slice());
+        if !update_startup(enabled, missing, owned, change)? {
+            return Ok(());
+        }
         let e = RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE, &mut k);
         if e != 0 {
-            return Err(format!("Не удалось открыть ключ автозапуска: {e}"));
+            return Err(StartupError::Windows(format!(
+                "Не удалось открыть ключ автозапуска для записи: {e}"
+            )));
         }
         let r = if enabled {
-            let exe = std::env::current_exe();
-            match exe {
-                Ok(exe) => {
-                    let mut val = vec![34u16];
-                    val.extend(exe.as_os_str().encode_wide());
-                    val.extend(super::w("\" --background"));
-                    RegSetValueExW(
-                        k,
-                        name.as_ptr(),
-                        0,
-                        REG_SZ,
-                        val.as_ptr().cast(),
-                        (val.len() * 2) as u32,
-                    )
-                }
-                Err(e) => {
-                    RegCloseKey(k);
-                    return Err(e.to_string());
-                }
-            }
+            RegSetValueExW(
+                k,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            )
         } else {
             let e = RegDeleteValueW(k, name.as_ptr());
             if e == ERROR_FILE_NOT_FOUND {
@@ -233,7 +272,9 @@ pub fn startup(enabled: bool) -> Result<(), String> {
         };
         RegCloseKey(k);
         if r != 0 {
-            Err(format!("Windows отклонила изменение автозапуска: {r}"))
+            Err(StartupError::Windows(format!(
+                "Windows отклонила изменение автозапуска: {r}"
+            )))
         } else {
             Ok(())
         }
@@ -243,6 +284,19 @@ pub fn startup(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_autostart_of_a_moved_copy_requires_confirmation() {
+        use StartupChange::*;
+        assert_eq!(update_startup(false, false, false, Reconcile), Ok(false));
+        assert_eq!(
+            update_startup(false, false, false, Explicit),
+            Err(StartupError::OtherCopy)
+        );
+        assert_eq!(update_startup(false, false, false, Confirmed), Ok(true));
+        assert_eq!(update_startup(false, false, true, Explicit), Ok(true));
+        assert_eq!(update_startup(false, true, false, Explicit), Ok(false));
+    }
 
     #[test]
     fn shell_fallback_is_used_only_for_elevation_required() {

@@ -8,7 +8,8 @@ mod profile_icons;
 mod surface;
 mod typography;
 mod ui;
-use crate::placement::{Proof, Slot};
+use crate::placement::Slot;
+mod probe_process;
 use applauncher::*;
 use std::{
     cell::{Cell, RefCell},
@@ -46,11 +47,14 @@ const ADD_APPLICATION: u32 = WM_APP + 9;
 const RESTORE_BADGE_ORDER: u32 = WM_APP + 10;
 const RESTORE_ORDER_TIMER: usize = 74;
 const PLACEMENT_TIMER: usize = 73;
+const EXIT_TIMER: usize = 75;
+const PROOF_TIMER: usize = 76;
+const RETRY_MESSAGES_TIMER: usize = 77;
 const FOREGROUND_RETRIES: u8 = 3;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
 type Batch = (String, Vec<StepReport>);
-static REPORT: std::sync::Mutex<Option<(RunGuard<'static>, Batch)>> = std::sync::Mutex::new(None);
-static PROOF: std::sync::Mutex<Option<(u64, Proof)>> = std::sync::Mutex::new(None);
+static REPORT: std::sync::Mutex<Option<Batch>> = std::sync::Mutex::new(None);
+static PROOF: std::sync::Mutex<Option<(u64, probe_process::Proof)>> = std::sync::Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const GEOMETRY_READY: u32 = WM_APP + 6;
 static BUTTON_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -60,14 +64,68 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static FOREGROUND_COVERS_PANEL: AtomicBool = AtomicBool::new(false);
 static DIRTY_GEOMETRY: AtomicBool = AtomicBool::new(false);
 static GATE: RunGate = RunGate::new();
+
+fn saved_profile(config: &Config, id: u64) -> Option<&Profile> {
+    config.profiles.iter().find(|profile| profile.id == id)
+}
+
+fn next_profile_id(saved: &Config, draft: &Config) -> u64 {
+    let mut id = 1;
+    while saved_profile(saved, id).is_some() || saved_profile(draft, id).is_some() {
+        id += 1;
+    }
+    id
+}
+
+struct PendingClick {
+    placement: (u64, Slot),
+    profile: Option<Profile>,
+}
+
+impl PendingClick {
+    fn new(placement: (u64, Slot), config: &Config) -> Self {
+        Self {
+            placement,
+            profile: config
+                .primary
+                .and_then(|id| saved_profile(config, id))
+                .cloned(),
+        }
+    }
+
+    fn confirm(self, placement: (u64, Slot)) -> Option<Self> {
+        (self.placement == placement).then_some(self)
+    }
+}
+
+fn publish_batch(
+    report: &std::sync::Mutex<Option<Batch>>,
+    guard: RunGuard<'_>,
+    batch: Batch,
+    notify: impl FnOnce(),
+) {
+    if let Ok(mut report) = report.lock() {
+        *report = Some(batch);
+    }
+    drop(guard);
+    notify();
+}
+
+fn launch_finished(worker: Option<&std::thread::JoinHandle<()>>) -> bool {
+    worker.is_none_or(|worker| worker.is_finished())
+}
+
 thread_local! {static DEFER:Cell<u32>=const{Cell::new(0)};static STATE:RefCell<Option<State>>=const{RefCell::new(None)};static SHELL_MSG:Cell<u32>=const{Cell::new(0)};}
 struct State {
+    proof_worker: Option<std::thread::JoinHandle<()>>,
+    launch_worker: Option<std::thread::JoinHandle<()>>,
+    exiting: bool,
     ready: bool,
     probing: bool,
     needs_probe: bool,
     foreground_retries: u8,
     visible: Option<(u64, Slot)>,
-    pending: Option<(u64, Slot)>,
+    pending: Option<PendingClick>,
     host: HWND,
     button: HWND,
     icon16: HICON,
@@ -111,9 +169,12 @@ fn with(f: impl FnOnce(&mut State)) {
                 .iter()
                 .enumerate()
                 {
-                    if bits & (1 << i) != 0 && *msg != 0 {
-                        PostMessageW(h, *msg, 0, 0);
+                    if bits & (1 << i) != 0 && *msg != 0 && PostMessageW(h, *msg, 0, 0) == 0 {
+                        DEFER.set(DEFER.get() | (1 << i));
                     }
+                }
+                if DEFER.get() != 0 {
+                    SetTimer(h, RETRY_MESSAGES_TIMER, 50, None);
                 }
             }
         }
@@ -210,6 +271,9 @@ pub fn run() {
             .skip(1)
             .map(|s| s.into_string().ok())
             .collect();
+        if args.as_deref().is_some_and(probe_process::run_worker) {
+            return;
+        }
         let mode = args.map(startup_mode).unwrap_or(StartupMode::Invalid);
         match mode {
             StartupMode::Invalid => return,
@@ -217,7 +281,7 @@ pub fn run() {
                 let placement = config_path()
                     .and_then(|path| load_config(&path).ok())
                     .map_or_else(WidgetPlacement::default, |config| config.widget_placement);
-                match crate::placement::probe(placement) {
+                match probe_process::probe(placement) {
                     Ok(((x, y, w, h), _)) => {
                         println!("placement=available x={x} y={y} w={w} h={h}")
                     }
@@ -264,6 +328,13 @@ pub fn run() {
         let (config, load_error) = match load_config(&path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e)),
+        };
+        let startup_error = if load_error.is_none() && path.is_file() {
+            launch::startup(config.startup, launch::StartupChange::Reconcile)
+                .err()
+                .map(|error| error.to_string())
+        } else {
+            None
         };
         let inst = GetModuleHandleW(null());
         let ic = icon(32);
@@ -345,7 +416,10 @@ pub fn run() {
             editor_maximized,
             fg_hook: fg,
             shell_hook: null_mut(),
-            status: String::new(),
+            status: startup_error.unwrap_or_default(),
+            launch_worker: None,
+            proof_worker: None,
+            exiting: false,
         };
         s.connect_shell();
         STATE.with(|v| *v.borrow_mut() = Some(s));
@@ -354,7 +428,18 @@ pub fn run() {
         }
         PostMessageW(host, RECHECK, 0, 0);
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        loop {
+            let result = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if result <= 0 {
+                if result < 0 {
+                    let code = GetLastError();
+                    error(
+                        host,
+                        &format!("Не удалось прочитать очередь сообщений Windows ({code})."),
+                    );
+                }
+                break;
+            }
             if surface::pretranslate(&msg) {
                 continue;
             }
@@ -384,6 +469,9 @@ pub fn run() {
         surface::close();
         MAIN.store(0, Ordering::Release);
         with(|s| {
+            if let Some(worker) = s.proof_worker.take() {
+                let _ = worker.join();
+            }
             s.remember_editor();
             if !s.fg_hook.is_null() {
                 UnhookWinEvent(s.fg_hook);
@@ -595,8 +683,16 @@ unsafe fn overlay_touches_badge(bounds: Rect) -> bool {
 unsafe fn request_recheck() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     let h = MAIN.load(Ordering::Acquire) as HWND;
-    if !h.is_null() && !DIRTY_GEOMETRY.swap(true, Ordering::AcqRel) {
-        PostMessageW(h, RECHECK, 0, 0);
+    if !h.is_null()
+        && !DIRTY_GEOMETRY.swap(true, Ordering::AcqRel)
+        && PostMessageW(h, RECHECK, 0, 0) == 0
+    {
+        let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
+        if !button.is_null() {
+            ShowWindow(button, SW_HIDE);
+        }
+        DEFER.set(DEFER.get() | (1 << 2));
+        SetTimer(h, RETRY_MESSAGES_TIMER, 50, None);
     }
 }
 impl State {
@@ -652,6 +748,9 @@ impl State {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
+        if self.shell_hook.is_null() || self.fg_hook.is_null() || SHELL_MSG.get() == 0 {
+            self.set_status("Кнопка скрыта: Windows не предоставила уведомления панели задач.");
+        }
     }
     unsafe fn open(&mut self) {
         if ui::add_app::is_open() {
@@ -690,11 +789,19 @@ impl State {
         }
     }
     unsafe fn place(&mut self) {
-        if self.button.is_null() || self.fg_hook.is_null() || self.shell_hook.is_null() {
+        if self.exiting
+            || self.button.is_null()
+            || self.fg_hook.is_null()
+            || self.shell_hook.is_null()
+            || SHELL_MSG.get() == 0
+        {
             return;
         }
         if self.probing {
             self.needs_probe = true;
+            return;
+        }
+        if SetTimer(self.host, PROOF_TIMER, 100, None) == 0 {
             return;
         }
         self.probing = true;
@@ -702,24 +809,20 @@ impl State {
         let host = self.host as isize;
         let generation = EPOCH.load(Ordering::Acquire);
         let placement = self.config.widget_placement;
-        if std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("taskbar-proof".into())
             .spawn(move || {
-                let started = std::time::Instant::now();
-                let slot = crate::placement::probe(placement);
-                let slot = if started.elapsed() <= std::time::Duration::from_secs(2) {
-                    slot
-                } else {
-                    Err("timeout")
-                };
+                let slot = probe_process::probe(placement);
                 if let Ok(mut p) = PROOF.lock() {
                     *p = Some((generation, slot));
                 }
                 PostMessageW(host as HWND, GEOMETRY_READY, 0, 0);
-            })
-            .is_err()
-        {
-            self.probing = false;
+            }) {
+            Ok(worker) => self.proof_worker = Some(worker),
+            Err(_) => {
+                self.probing = false;
+                KillTimer(self.host, PROOF_TIMER);
+            }
         }
     }
     unsafe fn accept_proof(&mut self) {
@@ -727,6 +830,7 @@ impl State {
         let Some((generation, slot)) = value else {
             return;
         };
+        KillTimer(self.host, PROOF_TIMER);
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
             if let Ok(((x, y, w, h), dpi)) = slot {
@@ -747,16 +851,26 @@ impl State {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     ) != 0
                 {
-                    self.visible = Some((generation, (x, y, w, h)));
+                    let placement = (generation, (x, y, w, h));
+                    self.visible = Some(placement);
                     surface::finish_recheck(self.visible);
-                    if self.pending.take() == self.visible {
-                        self.primary();
+                    if let Some(click) = self
+                        .pending
+                        .take()
+                        .and_then(|click| click.confirm(placement))
+                    {
+                        if let Some(profile) = click.profile {
+                            self.dispatch(profile);
+                        } else {
+                            self.open();
+                        }
                     } else if badge_under_cursor(self.button) {
                         // A recheck can restore the badge under a stationary
                         // pointer after Windows canceled the old mouse tracking.
                         PostMessageW(self.button, WM_MOUSEMOVE, 0, 0);
                     }
                 } else {
+                    self.pending = None;
                     surface::finish_recheck(None);
                 }
             } else {
@@ -764,8 +878,10 @@ impl State {
                 surface::finish_recheck(None);
                 // Focus may briefly be unset when the popup releases it.
                 // Retry a bounded number of times without exposing an unproven slot.
-                if matches!(slot, Err(crate::placement::FOREGROUND_TRANSITION))
-                    && self.foreground_retries > 0
+                if matches!(
+                    slot.as_ref().map_err(String::as_str),
+                    Err(crate::placement::FOREGROUND_TRANSITION)
+                ) && self.foreground_retries > 0
                     && !self.needs_probe
                 {
                     self.foreground_retries -= 1;
@@ -788,7 +904,7 @@ impl State {
             return;
         }
         self.visible = None;
-        self.pending = Some((g, slot));
+        self.pending = Some(PendingClick::new((g, slot), &self.config));
         ShowWindow(self.button, SW_HIDE);
         self.place();
     }
@@ -846,6 +962,9 @@ impl State {
         );
     }
     unsafe fn dispatch(&mut self, p: Profile) {
+        if self.exiting {
+            return;
+        }
         if p.apps.is_empty() {
             self.set_status("Профиль пуст. Добавьте приложение.");
             self.open();
@@ -861,27 +980,44 @@ impl State {
             .name("profile-launch".into())
             .spawn(move || {
                 let result = run_profile_with(&p, launch::dispatch);
-                if let Ok(mut m) = REPORT.lock() {
-                    *m = Some((guard, (p.name, result)));
-                }
-                PostMessageW(h as HWND, DONE, 0, 0);
+                publish_batch(&REPORT, guard, (p.name, result), || {
+                    PostMessageW(h as HWND, DONE, 0, 0);
+                });
             });
-        if let Err(e) = r {
-            error(self.host, &e.to_string())
+        match r {
+            Ok(worker) => self.launch_worker = Some(worker),
+            Err(e) => error(self.host, &e.to_string()),
         }
     }
-    unsafe fn primary(&mut self) {
-        if let Some(p) = self
-            .config
-            .profiles
-            .iter()
-            .find(|p| Some(p.id) == self.config.primary)
-            .cloned()
-        {
-            self.dispatch(p)
-        } else {
-            self.open()
+    unsafe fn dispatch_saved(&mut self, id: u64) {
+        if let Some(profile) = saved_profile(&self.config, id).cloned() {
+            self.dispatch(profile);
         }
+    }
+
+    unsafe fn request_exit(&mut self) {
+        if self.exiting {
+            if launch_finished(self.launch_worker.as_ref())
+                || confirm(self.host, "Запуск профиля ещё не завершён. Выйти сейчас и пропустить оставшиеся приложения?")
+            {
+                KillTimer(self.host, EXIT_TIMER);
+                PostQuitMessage(0);
+            }
+            return;
+        }
+        if launch_finished(self.launch_worker.as_ref()) {
+            PostQuitMessage(0);
+            return;
+        }
+        if SetTimer(self.host, EXIT_TIMER, 50, None) == 0 {
+            error(
+                self.host,
+                "Не удалось дождаться завершения запуска. Повторите выход.",
+            );
+            return;
+        }
+        self.exiting = true;
+        self.set_status("Ожидание запуска. Для немедленного выхода выберите «Выход» ещё раз.");
     }
     unsafe fn show_surface(&mut self, menu: bool, keyboard: bool) {
         let Some((generation, (x, y, w, h))) = self.visible else {
@@ -925,14 +1061,12 @@ impl State {
             }
             surface::Action::Placement(placement) => self.set_widget_placement(placement),
             surface::Action::Exit => {
-                if self.may_close() {
-                    PostQuitMessage(0);
+                if self.exiting || self.may_close() {
+                    self.request_exit();
                 }
             }
             surface::Action::Profile(id) => {
-                if let Some(profile) = self.config.profiles.iter().find(|p| p.id == id).cloned() {
-                    self.dispatch(profile);
-                }
+                self.dispatch_saved(id);
             }
         }
     }
@@ -1016,6 +1150,24 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|s| s.restore_badge_order());
             // Explorer may finish restacking just after the focus notification.
             SetTimer(h, RESTORE_ORDER_TIMER, 60, None);
+            0
+        }
+        WM_TIMER if wp == RETRY_MESSAGES_TIMER => {
+            KillTimer(h, RETRY_MESSAGES_TIMER);
+            with(|_| {});
+            0
+        }
+        WM_TIMER if wp == PROOF_TIMER => {
+            with(|s| s.accept_proof());
+            0
+        }
+        WM_TIMER if wp == EXIT_TIMER => {
+            with(|s| {
+                if s.exiting && launch_finished(s.launch_worker.as_ref()) {
+                    KillTimer(h, EXIT_TIMER);
+                    PostQuitMessage(0);
+                }
+            });
             0
         }
         WM_TIMER if wp == RESTORE_ORDER_TIMER => {
@@ -1130,7 +1282,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         }
         DONE => {
             let batch = REPORT.lock().ok().and_then(|mut m| m.take());
-            let Some((_guard, (name, steps))) = batch else {
+            let Some((name, steps)) = batch else {
                 return 0;
             };
             with(|s| {
@@ -1156,16 +1308,26 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         _ => DefWindowProcW(h, m, wp, lp),
     }
 }
-const SINGLE_CLICK_TIMER: usize = 1;
 thread_local! {
     static ARM: Cell<bool> = const { Cell::new(false) };
     static LEFT_PRESSED: Cell<bool> = const { Cell::new(false) };
-    static SINGLE_CLICK: Cell<Option<u64>> = const { Cell::new(None) };
+    static LAST_BADGE_CLICK: Cell<Option<(u32, i32, i32)>> = const { Cell::new(None) };
 }
 
-unsafe fn cancel_badge_click(h: HWND) {
-    KillTimer(h, SINGLE_CLICK_TIMER);
-    SINGLE_CLICK.set(None);
+fn repeated_badge_click(
+    previous: Option<(u32, i32, i32)>,
+    click: (u32, i32, i32),
+    interval: u32,
+    bounds: (u32, u32),
+) -> bool {
+    previous.is_some_and(|(time, x, y)| {
+        click.0.wrapping_sub(time) <= interval
+            && click.1.abs_diff(x) <= bounds.0 / 2
+            && click.2.abs_diff(y) <= bounds.1 / 2
+    })
+}
+
+fn cancel_badge_click() {
     LEFT_PRESSED.set(false);
 }
 unsafe fn badge_under_cursor(hwnd: HWND) -> bool {
@@ -1207,7 +1369,7 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         }
         WM_SHOWWINDOW if wp == 0 => {
             ARM.set(false);
-            cancel_badge_click(h);
+            cancel_badge_click();
             DefWindowProcW(h, m, wp, lp)
         }
         WM_LBUTTONDOWN => {
@@ -1215,25 +1377,33 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_LBUTTONDBLCLK | WM_CANCELMODE | WM_NCDESTROY => {
-            cancel_badge_click(h);
+            cancel_badge_click();
             DefWindowProcW(h, m, wp, lp)
         }
         WM_LBUTTONUP => {
             if LEFT_PRESSED.replace(false)
-                && SetTimer(h, SINGLE_CLICK_TIMER, GetDoubleClickTime(), None) != 0
+                && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                && badge_under_cursor(h)
             {
-                SINGLE_CLICK.set(Some(EPOCH.load(Ordering::Acquire)));
-            }
-            0
-        }
-        WM_TIMER if wp == SINGLE_CLICK_TIMER => {
-            KillTimer(h, SINGLE_CLICK_TIMER);
-            if let Some(generation) = SINGLE_CLICK.take() {
-                if generation == EPOCH.load(Ordering::Acquire)
-                    && !DIRTY_GEOMETRY.load(Ordering::Acquire)
-                    && badge_under_cursor(h)
-                {
-                    PostMessageW(host, CLICK, generation as usize, 0);
+                let generation = EPOCH.load(Ordering::Acquire);
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point) != 0 {
+                    // A placement refresh can hide and restore the badge
+                    // between clicks, so also classify the pair across that refresh.
+                    let click = (GetMessageTime() as u32, point.x, point.y);
+                    let bounds = (
+                        GetSystemMetrics(SM_CXDOUBLECLK).max(0) as u32,
+                        GetSystemMetrics(SM_CYDOUBLECLK).max(0) as u32,
+                    );
+                    if !repeated_badge_click(
+                        LAST_BADGE_CLICK.get(),
+                        click,
+                        GetDoubleClickTime(),
+                        bounds,
+                    ) && PostMessageW(host, CLICK, generation as usize, 0) != 0
+                    {
+                        LAST_BADGE_CLICK.set(Some(click));
+                    }
                 }
             }
             0
@@ -1241,7 +1411,7 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         // DefWindowProc translates a real WM_RBUTTONUP into WM_CONTEXTMENU.
         // Consume only the latter so a single gesture cannot enqueue two menus.
         WM_CONTEXTMENU => {
-            cancel_badge_click(h);
+            cancel_badge_click();
             PostMessageW(host, MENU, usize::from(lp == -1), 0);
             0
         }
@@ -1251,5 +1421,103 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_notification_does_not_hold_the_launch_gate() {
+        let gate = RunGate::new();
+        let report = std::sync::Mutex::new(None);
+        let guard = gate.try_enter().unwrap();
+        assert!(gate.try_enter().is_none());
+        publish_batch(&report, guard, ("first".into(), Vec::new()), || {});
+        let next = gate.try_enter().expect("notification is optional");
+        publish_batch(&report, next, ("second".into(), Vec::new()), || {});
+        assert_eq!(report.into_inner().unwrap().unwrap().0, "second");
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_active_launch_worker() {
+        let (finish, pending) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            pending.recv().unwrap();
+        });
+        assert!(!launch_finished(Some(&worker)));
+        finish.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !launch_finished(Some(&worker)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(launch_finished(Some(&worker)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_lookup_prefers_the_saved_order_and_ignores_new_drafts() {
+        let profile = Profile {
+            id: 1,
+            name: "Saved".into(),
+            icon: ProfileIcon::Default,
+            apps: ["A", "B"]
+                .map(|name| AppEntry {
+                    name: name.into(),
+                    path: PathBuf::from(format!(r"C:\{name}.exe")),
+                })
+                .to_vec(),
+        };
+        let config = Config {
+            primary: Some(1),
+            profiles: vec![profile.clone()],
+            ..Config::default()
+        };
+        let mut draft = profile;
+        draft.apps.reverse();
+        assert_eq!(saved_profile(&config, draft.id).unwrap().apps[0].name, "A");
+        assert_eq!(draft.apps[0].name, "B");
+        assert!(saved_profile(&config, 2).is_none());
+        assert_eq!(next_profile_id(&config, &Config::default()), 2);
+        assert_eq!(next_profile_id(&Config::default(), &config), 2);
+        assert_eq!(next_profile_id(&config, &config), 2);
+    }
+
+    #[test]
+    fn pending_badge_click_retains_the_original_saved_profile() {
+        let profile = |id, name: &str| Profile {
+            id,
+            name: name.into(),
+            icon: ProfileIcon::Default,
+            apps: vec![AppEntry {
+                name: name.into(),
+                path: PathBuf::from(format!(r"C:\{name}.exe")),
+            }],
+        };
+        let mut config = Config {
+            primary: Some(1),
+            profiles: vec![profile(1, "A"), profile(2, "B")],
+            ..Config::default()
+        };
+        let placement = (7, (0, 0, 24, 24));
+        let click = PendingClick::new(placement, &config);
+        let stale = PendingClick::new(placement, &config);
+        config.primary = Some(2);
+        config.profiles.remove(0);
+        assert_eq!(
+            click.confirm(placement).unwrap().profile.unwrap().apps[0].name,
+            "A"
+        );
+        assert!(stale.confirm((8, placement.1)).is_none());
+    }
+
+    #[test]
+    fn badge_click_pair_is_local_and_handles_timestamp_wrap() {
+        let last = Some((u32::MAX - 10, 100, 100));
+        assert!(repeated_badge_click(last, (10, 101, 100), 500, (4, 4)));
+        assert!(!repeated_badge_click(last, (10, 104, 100), 500, (4, 4)));
+        assert!(!repeated_badge_click(last, (501, 101, 100), 500, (4, 4)));
+        assert!(!repeated_badge_click(None, (10, 101, 100), 500, (4, 4)));
     }
 }

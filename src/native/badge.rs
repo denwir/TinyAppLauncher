@@ -43,6 +43,8 @@ pub(super) unsafe fn pixels(hwnd: HWND, slot: Slot, dpi: i32, hovered: bool) -> 
         ) != 0;
         // GDI may buffer drawing; synchronize before reading the DIB.
         GdiFlush();
+        // SAFETY: layered::update created this writable DIB at the validated slot
+        // size, and GdiFlush completed GDI access before the Rust slice is built.
         let rgba = std::slice::from_raw_parts_mut(bits, pixel_count);
         if !drawn || !rgba.iter().any(|pixel| pixel[3] != 0) {
             return false;

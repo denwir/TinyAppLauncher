@@ -40,7 +40,7 @@ Portable-сборка не создаёт ярлык в меню «Пуск». �
 
 ## Сборка из исходников
 
-Нужны стабильный Rust, MSVC x64 и Windows SDK. Запустите команды из корня репозитория в терминале разработчика Visual Studio, где доступен `rc.exe`.
+Сборка выпуска проверяется с Rust 1.100.1, MSVC x64 и Windows SDK. Запустите команды из корня репозитория в терминале разработчика Visual Studio, где доступен `rc.exe`.
 
 ```powershell
 cargo fmt --all -- --check
@@ -49,7 +49,19 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-Исполняемый файл: `target/release/AppLauncher.exe`.
+Исполняемый файл Cargo: `target/release/AppLauncher.exe`.
+
+Чтобы получить готовый EXE с уровнем целостности **Medium**, запустите
+скрипт из обычного терминала разработчика Visual Studio без повышения прав:
+
+```powershell
+.\scripts\Build-MediumRelease.ps1
+```
+
+Скрипт использует тот же кэш `target` и создает новый EXE в
+`%LOCALAPPDATA%\TinyAppLauncher-Builds`. Он сверяет SHA-256 с результатом
+Cargo и выводит путь и метку файла через `icacls`. При стандартном уровне
+Medium явная обязательная метка может отсутствовать в этом выводе.
 
 <details>
 <summary>Если диагностика возвращает <code>automation-tree</code></summary>
