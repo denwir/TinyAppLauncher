@@ -209,6 +209,13 @@ unsafe fn pick(owner: HWND) -> Option<AppEntry> {
         | OFN_NOCHANGEDIR
         | OFN_NODEREFERENCELINKS;
     if GetOpenFileNameW(&mut of) == 0 {
+        let code = CommDlgExtendedError();
+        if code != 0 {
+            error(
+                owner,
+                &format!("Не удалось открыть диалог выбора файла (0x{code:X})."),
+            );
+        }
         return None;
     }
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
@@ -247,7 +254,7 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         SendDlgItemMessageW(h, PATH as i32, EM_SETLIMITTEXT, 32766, 0);
-        SendDlgItemMessageW(h, APP_NAME as i32, EM_SETLIMITTEXT, 160, 0);
+        SendDlgItemMessageW(h, APP_NAME as i32, EM_SETLIMITTEXT, MAX_LABEL_CHARS * 2, 0);
         SendMessageW(h, DM_SETDEFID, COMMIT_APP, 0);
         ACTIVE.set(h);
         place(GetWindow(h, GW_OWNER));
@@ -325,7 +332,7 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let invalid = if !valid_app_path(&path) {
                         Some((PATH, "Выберите локальный абсолютный путь к EXE или LNK."))
                     } else if name.is_empty()
-                        || name.chars().count() > 160
+                        || name.chars().count() > MAX_LABEL_CHARS
                         || name.chars().any(char::is_control)
                     {
                         Some((

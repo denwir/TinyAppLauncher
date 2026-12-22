@@ -391,7 +391,7 @@ impl State {
                 null(),
             );
         }
-        self.list(NAME, EM_SETLIMITTEXT, 160, 0);
+        self.list(NAME, EM_SETLIMITTEXT, MAX_LABEL_CHARS * 2, 0);
         windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
         icons::attach(self.host);
         motion::attach(self.ctl(STARTUP));
@@ -814,7 +814,10 @@ impl State {
         ] {
             EnableWindow(self.ctl(id), editable as i32);
         }
-        EnableWindow(self.ctl(RUN), p.is_some_and(|p| !p.apps.is_empty()) as i32);
+        let can_run = p
+            .and_then(|draft| saved_profile(&self.config, draft.id))
+            .is_some_and(|saved| !saved.apps.is_empty());
+        EnableWindow(self.ctl(RUN), can_run as i32);
         self.update_row_actions();
     }
     unsafe fn update_row_actions(&self) {
@@ -859,7 +862,7 @@ impl State {
         if self.config.widget_placement != placement {
             let mut saved = self.config.clone();
             saved.widget_placement = placement;
-            if let Err(message) = save_config(&self.path, &saved) {
+            if let Err(message) = save_config_if_current(&self.path, &self.config, &saved) {
                 error(self.host, &message);
                 return;
             }
@@ -881,19 +884,8 @@ impl State {
             error(self.host, &e);
             return;
         }
-        let changed = self.config.startup != self.draft.startup;
-        if changed {
-            if let Err(e) = launch::startup(self.draft.startup) {
-                error(self.host, &e);
-                return;
-            }
-        }
-        if let Err(mut e) = save_config(&self.path, &self.draft) {
-            if changed {
-                if let Err(back) = launch::startup(self.config.startup) {
-                    e.push_str(&format!("\nНе удалось вернуть автозапуск: {back}"));
-                }
-            }
+        let startup_changed = self.config.startup != self.draft.startup;
+        if let Err(e) = save_config_if_current(&self.path, &self.config, &self.draft) {
             error(self.host, &e);
             return;
         }
@@ -903,7 +895,35 @@ impl State {
             request_recheck();
         }
         self.refresh();
-        self.set_status("Настройки сохранены.");
+        let enabled = self.config.startup;
+        let change = if startup_changed {
+            launch::StartupChange::Explicit
+        } else {
+            launch::StartupChange::Reconcile
+        };
+        let result = launch::startup(enabled, change);
+        let result = if startup_changed && result == Err(launch::StartupError::OtherCopy) {
+            let question = if enabled {
+                "Автозапуск настроен для другой копии AppLauncher. Заменить её этой копией?"
+            } else {
+                "Автозапуск настроен для другой копии AppLauncher. Удалить её запись автозапуска?"
+            };
+            if confirm(self.host, question) {
+                launch::startup(enabled, launch::StartupChange::Confirmed)
+            } else {
+                self.set_status("Настройки сохранены. Существующая запись автозапуска сохранена.");
+                return;
+            }
+        } else {
+            result
+        };
+        match result {
+            Ok(()) => self.set_status("Настройки сохранены."),
+            Err(message) => {
+                self.set_status("Настройки сохранены. Автозапуск не обновлён.");
+                error(self.host, &message.to_string());
+            }
+        }
     }
     unsafe fn actions_menu(&self, which: usize, items: &[(usize, &str, bool)]) -> usize {
         let menu = CreatePopupMenu();
@@ -982,10 +1002,7 @@ impl State {
                     error(self.host, "Достигнут предел профилей.");
                     return;
                 }
-                let mut id = 1;
-                while self.draft.profiles.iter().any(|p| p.id == id) {
-                    id += 1;
-                }
+                let id = next_profile_id(&self.config, &self.draft);
                 self.draft.profiles.push(Profile {
                     id,
                     name: format!("Профиль {id}"),
@@ -1056,12 +1073,19 @@ impl State {
                 }
             }
             15 => {
-                if self.sel < self.draft.profiles.len()
-                    && confirm(
-                        self.host,
+                if let Some(selected) = self.draft.profiles.get(self.sel) {
+                    let mut message = String::from(
                         "Удалить профиль из списка? Изменение вступит в силу после сохранения.",
-                    )
-                {
+                    );
+                    if self.draft.primary == Some(selected.id) {
+                        if let Some(next) = self.draft.profiles.iter().find(|p| p.id != selected.id)
+                        {
+                            message.push_str(&format!("\nНовым основным станет «{}».", next.name));
+                        }
+                    }
+                    if !confirm(self.host, &message) {
+                        return;
+                    }
                     let old = self.draft.profiles.remove(self.sel);
                     if self.draft.primary == Some(old.id) {
                         self.draft.primary = self.draft.profiles.first().map(|p| p.id);
@@ -1159,16 +1183,8 @@ impl State {
             }
             SAVE => self.save(),
             RUN if PAGE.get() == Page::Profiles => {
-                if let Err(e) = self.draft.validate() {
-                    error(self.host, &e)
-                } else if let Some(p) = self
-                    .draft
-                    .profiles
-                    .get(self.sel)
-                    .filter(|p| !p.apps.is_empty())
-                    .cloned()
-                {
-                    self.dispatch(p)
+                if let Some(id) = self.draft.profiles.get(self.sel).map(|p| p.id) {
+                    self.dispatch_saved(id);
                 }
             }
             33 => {
@@ -1176,7 +1192,7 @@ impl State {
                     self.reset_draft();
                 }
             }
-            34 if self.may_close() => PostQuitMessage(0),
+            34 if self.exiting || self.may_close() => self.request_exit(),
             _ => {}
         }
     }

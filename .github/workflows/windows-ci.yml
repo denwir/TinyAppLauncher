@@ -21,12 +21,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up stable Rust
+      - name: Set up Rust 1.100.1
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
-          rustup default stable-x86_64-pc-windows-msvc
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1-x86_64-pc-windows-msvc
 
       - name: Check formatting, lint, test, and build
         shell: pwsh
@@ -43,3 +43,29 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked --release
+
+      - name: Check the Explorer icon in the release executable
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class AppLauncherResources {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+              [DllImport("kernel32.dll", EntryPoint = "FindResourceW", ExactSpelling = true)]
+              public static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+              [DllImport("kernel32.dll")]
+              public static extern bool FreeLibrary(IntPtr module);
+          }
+          '@
+          $exe = (Resolve-Path 'target/release/AppLauncher.exe').Path
+          $module = [AppLauncherResources]::LoadLibraryEx($exe, [IntPtr]::Zero, 2)
+          if ($module -eq [IntPtr]::Zero) { throw 'Could not load PE resources' }
+          try {
+            # build.rs declares resource 1, ICON compiles into RT_GROUP_ICON (14).
+            $icon = [AppLauncherResources]::FindResource($module, [IntPtr]1, [IntPtr]14)
+            if ($icon -eq [IntPtr]::Zero) { throw 'Missing Explorer icon resource 1' }
+          } finally {
+            [void][AppLauncherResources]::FreeLibrary($module)
+          }

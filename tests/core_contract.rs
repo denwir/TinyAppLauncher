@@ -1,5 +1,5 @@
 use applauncher::{
-    background_only, load_config, run_profile_with, save_config, AppEntry, Config, Profile,
+    load_config, run_profile_with, save_config, save_config_if_current, AppEntry, Config, Profile,
     ProfileIcon, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
@@ -131,15 +131,6 @@ fn dispatch_guard_does_not_leave_the_gate_locked_after_unwinding() {
 }
 
 #[test]
-fn only_the_exact_lone_background_flag_selects_the_logon_path() {
-    assert!(background_only(["--background"]));
-    assert!(!background_only(std::iter::empty::<&str>()));
-    assert!(!background_only(["--background", "--other"]));
-    assert!(!background_only(["--other", "--background"]));
-    assert!(!background_only(["--Background"]));
-}
-
-#[test]
 fn first_run_defaults_are_empty_and_read_does_not_create_the_file() {
     let tmp = Scratch::new();
     let path = tmp.0.join("config.json");
@@ -148,6 +139,22 @@ fn first_run_defaults_are_empty_and_read_does_not_create_the_file() {
     assert!(config.primary.is_none());
     assert!(config.validate().is_ok());
     assert!(!path.exists());
+}
+
+#[test]
+fn stale_editor_draft_preserves_a_valid_external_change() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let opened = load_config(&path).unwrap();
+    let mut external = opened.clone();
+    external.widget_placement = WidgetPlacement::Left;
+    save_config(&path, &external).unwrap();
+    let mut draft = opened.clone();
+    draft.widget_placement = WidgetPlacement::BeforeIcons;
+    assert!(save_config_if_current(&path, &opened, &draft).is_err());
+    assert_eq!(load_config(&path).unwrap(), external);
+    save_config_if_current(&path, &external, &draft).unwrap();
+    assert_eq!(load_config(&path).unwrap(), draft);
 }
 
 #[test]
