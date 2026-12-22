@@ -372,9 +372,14 @@ mod tests {
                 .expect("save shortcut");
         }
         let (got_target, got_args, got_work) = shortcut(&lnk).expect("parse shortcut");
-        assert_eq!(got_target, target);
+        // Windows can expand a short name in TEMP when persisting a Shell Link.
+        let canonical = |path: &Path| path.canonicalize().expect("resolve fixture path");
+        assert_eq!(canonical(&got_target), canonical(&target));
         assert_eq!(got_args, args);
-        assert_eq!(got_work, Some(work));
+        assert_eq!(
+            canonical(&got_work.expect("working directory")),
+            canonical(&work)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
