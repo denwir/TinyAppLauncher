@@ -37,6 +37,8 @@ The portable build runs without installation or a Start menu shortcut. Running `
 - **Start at sign-in.** Off by default. When enabled, it starts AppLauncher at sign-in. Profiles run when you select them.
 - **Editor window.** Remembers its position, size, and maximized state. If the previous monitor is disconnected, the editor opens on an available monitor.
 
+**Diagnosis and recovery (source build).** General settings shows the last taskbar placement result. If the button is hidden, run `AppLauncher.exe --settings`. If the layout picker says “Recover layout…”, you can confirm moving the damaged `profile-layout.json` to a separate backup folder. Your profiles in `config.json` are unchanged. Then choose List or Grid again.
+
 ## Build from source
 
 Run these commands from the repository root in a Visual Studio Developer PowerShell with Rust 1.100.1, MSVC x64, and the Windows SDK. The build uses `rc.exe` to embed the Explorer icon.
