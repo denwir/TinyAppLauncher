@@ -119,6 +119,23 @@ pub struct Config {
     #[serde(default)]
     pub widget_placement: WidgetPlacement,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLayoutConfig {
+    version: u32,
+    primary: Option<u64>,
+    profiles: Vec<Profile>,
+    startup: bool,
+    #[serde(default)]
+    theme: Theme,
+    #[serde(default)]
+    language: Language,
+    #[serde(default)]
+    widget_placement: WidgetPlacement,
+    profile_layout: ProfileLayout,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -217,13 +234,13 @@ impl Config {
     }
 }
 pub fn load_config(path: &Path) -> Result<Config, String> {
-    load_config_with_language(path, Language::default())
+    read_config(path, Language::default()).map(|(config, _)| config)
 }
 
-fn load_config_with_language(path: &Path, fallback: Language) -> Result<Config, String> {
+fn read_config(path: &Path, fallback: Language) -> Result<(Config, Option<ProfileLayout>), String> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
         Err(e) => return Err(e.to_string()),
     };
     let mut bytes = Vec::new();
@@ -238,9 +255,27 @@ fn load_config_with_language(path: &Path, fallback: Language) -> Result<Config, 
             )
             .into());
     }
-    let c: Config = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let (c, layout) = match serde_json::from_slice::<Config>(&bytes) {
+        Ok(config) => (config, None),
+        Err(error) => {
+            let old: LegacyLayoutConfig =
+                serde_json::from_slice(&bytes).map_err(|_| error.to_string())?;
+            (
+                Config {
+                    version: old.version,
+                    primary: old.primary,
+                    profiles: old.profiles,
+                    startup: old.startup,
+                    theme: old.theme,
+                    language: old.language,
+                    widget_placement: old.widget_placement,
+                },
+                Some(old.profile_layout),
+            )
+        }
+    };
     c.validate()?;
-    Ok(c)
+    Ok((c, layout))
 }
 static NONCE: AtomicU64 = AtomicU64::new(1);
 pub fn save_config_if_current(path: &Path, expected: &Config, next: &Config) -> Result<(), String> {
@@ -266,7 +301,7 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
     write_settings(path, &data, || {
         // Check the disk snapshot just before replacement. The launcher
         // serializes its own edits; external writers do not share its lock.
-        let current = load_config_with_language(path, c.language)?;
+        let (current, legacy_layout) = read_config(path, c.language)?;
         if expected.is_some_and(|expected| *expected != current) {
             return Err(
                 c.language.text(
@@ -276,16 +311,26 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
                     .into(),
             );
         }
+        if let Some(layout) = legacy_layout {
+            if load_layout_file(path)?.is_none() {
+                save_profile_layout(path, layout, layout, c.language)?;
+            }
+        }
         Ok(())
     })
 }
 
 pub fn load_profile_layout(config_path: &Path) -> Result<ProfileLayout, String> {
+    if let Some(layout) = load_layout_file(config_path)? {
+        return Ok(layout);
+    }
+    read_config(config_path, Language::default()).map(|(_, layout)| layout.unwrap_or_default())
+}
+
+fn load_layout_file(config_path: &Path) -> Result<Option<ProfileLayout>, String> {
     let file = match fs::File::open(config_path.with_file_name("profile-layout.json")) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ProfileLayout::List)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     let mut bytes = Vec::new();
@@ -295,7 +340,9 @@ pub fn load_profile_layout(config_path: &Path) -> Result<ProfileLayout, String> 
     if bytes.len() > 64 {
         return Err("profile-layout.json exceeds 64 bytes".into());
     }
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 pub fn save_profile_layout(
