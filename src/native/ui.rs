@@ -14,6 +14,8 @@ pub(super) use motion::{attach_button_hover, button_hovered, clear_sidebar};
 pub(super) mod menu;
 #[path = "ui_paint.rs"]
 mod paint;
+#[path = "ui_reorder.rs"]
+pub(super) mod reorder;
 pub(super) use paint::draw_item;
 pub(super) const SAVE: usize = 31;
 pub(super) const RUN: usize = 32;
@@ -340,7 +342,6 @@ unsafe fn text(h: HWND) -> String {
 // Subclass only the ordered list, never Explorer. The native LISTBOX keeps
 // selection, accessibility and scroll handling. Drag capture exists only
 // between a press on a row grip and the following release/cancellation.
-thread_local! {static DRAG_FROM: Cell<Option<usize>>=const{Cell::new(None)};}
 unsafe extern "system" fn app_list_proc(
     h: HWND,
     msg: u32,
@@ -350,55 +351,10 @@ unsafe extern "system" fn app_list_proc(
     _: usize,
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    let under = || {
-        let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
-        if (hit as usize >> 16) & 0xffff != 0 {
-            None
-        } else {
-            Some(hit as usize & 0xffff)
-        }
-    };
+    if reorder::handle(h, msg, wp, lp) {
+        return isize::from(msg == WM_SETCURSOR);
+    }
     match msg {
-        WM_LBUTTONDOWN
-            if ((lp as i16 as i32) * 96 / GetDpiForWindow(h).max(96) as i32) >= 34
-                && ((lp as i16 as i32) * 96 / GetDpiForWindow(h).max(96) as i32) < 62 =>
-        {
-            if let Some(i) =
-                under().filter(|i| *i < (SendMessageW(h, LB_GETCOUNT, 0, 0).max(0) as usize))
-            {
-                SetFocus(h);
-                SendMessageW(h, LB_SETCURSEL, i, 0);
-                with(|s| s.update_row_actions());
-                SetCapture(h);
-                DRAG_FROM.set(Some(i));
-                return 0;
-            }
-        }
-        WM_LBUTTONUP if DRAG_FROM.get().is_some() => {
-            let from = DRAG_FROM.take();
-            let to = under();
-            if GetCapture() == h {
-                ReleaseCapture();
-            }
-            if let (Some(a), Some(b)) = (from, to) {
-                with(|s| {
-                    if PAGE.get() != Page::Profiles || s.load_error.is_some() {
-                        return;
-                    }
-                    if let Some(p) = s.draft.profiles.get_mut(s.sel) {
-                        if a != b && a < p.apps.len() && b < p.apps.len() {
-                            let app = p.apps.remove(a);
-                            p.apps.insert(b, app);
-                            s.refresh_apps(Some(b));
-                        }
-                    }
-                });
-            }
-            return 0;
-        }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            DRAG_FROM.set(None);
-        }
         WM_KEYDOWN if wp == VK_DELETE as usize => {
             SendMessageW(GetParent(h), WM_COMMAND, ROW_MINUS, 2);
             return 0;
@@ -442,8 +398,8 @@ unsafe extern "system" fn app_list_proc(
             return 0;
         }
         WM_NCDESTROY => {
-            DRAG_FROM.set(None);
             RemoveWindowSubclass(h, Some(app_list_proc), sub_id);
+            BufferedPaintUnInit();
         }
         _ => {}
     }
@@ -500,7 +456,15 @@ impl State {
             }
         }
         self.list(NAME, EM_SETLIMITTEXT, MAX_LABEL_CHARS * 2, 0);
-        windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
+        if windows_sys::Win32::UI::Shell::SetWindowSubclass(
+            self.ctl(APPS),
+            Some(app_list_proc),
+            1,
+            0,
+        ) != 0
+        {
+            BufferedPaintInit();
+        }
         icons::attach(self.host);
         motion::attach(self.ctl(STARTUP));
         motion::attach_sidebar(self.ctl(PROFILES), self.ctl(GENERAL));
@@ -716,6 +680,7 @@ impl State {
         let mut client = RECT::default();
         let i = self.list(APPS, LB_GETCURSEL, 0, 0);
         let have_row = PAGE.get() == Page::Profiles
+            && !reorder::active()
             && i >= 0
             && self.list(
                 APPS,

@@ -578,7 +578,9 @@ pub fn run() {
             }
             if IsWindowVisible(host) != 0 && (msg.hwnd == host || IsChild(host, msg.hwnd) != 0) {
                 if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
-                    SendMessageW(host, WM_CLOSE, 0, 0);
+                    if !ui::reorder::cancel() {
+                        SendMessageW(host, WM_CLOSE, 0, 0);
+                    }
                     continue;
                 }
                 if msg.message == WM_KEYDOWN

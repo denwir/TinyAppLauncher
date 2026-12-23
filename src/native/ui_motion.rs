@@ -7,18 +7,34 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 const TIMER: usize = 0xA917;
 const DURATION: Duration = Duration::from_millis(110);
 #[derive(Clone, Copy)]
-struct Tween {
+pub(super) struct Tween {
     hwnd: HWND,
     started: Instant,
     from: f32,
     to: f32,
 }
 impl Tween {
-    fn value(self) -> f32 {
+    pub(super) fn new(hwnd: HWND, from: f32, to: f32) -> Self {
+        Self {
+            hwnd,
+            started: Instant::now(),
+            from,
+            to,
+        }
+    }
+
+    pub(super) fn finished(self) -> bool {
+        self.started.elapsed() >= DURATION
+    }
+
+    pub(super) fn value(self) -> f32 {
         let n = (self.started.elapsed().as_secs_f32() / DURATION.as_secs_f32()).clamp(0.0, 1.0);
         let easing = 1.0 - (1.0 - n) * (1.0 - n);
         self.from + (self.to - self.from) * easing
     }
+}
+pub(super) fn animations_allowed() -> bool {
+    ALLOWED.get()
 }
 thread_local! {
     static CONTROL: Cell<HWND> = const { Cell::new(null_mut()) };

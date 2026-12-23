@@ -420,6 +420,7 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         if v.is_empty() {
             return;
         }
+        let (lift, marker) = reorder::feedback(d.itemID as usize);
         let base = if picked {
             if p.high {
                 p.active
@@ -429,12 +430,10 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         } else {
             p.card
         };
-        let fg = if picked && p.high {
-            p.selected_text
-        } else {
-            p.text
-        };
-        let quiet = if picked && p.high { fg } else { p.quiet };
+        let base = blend(base, p.active, lift);
+        let highlighted = picked && p.high;
+        let fg = if highlighted { p.selected_text } else { p.text };
+        let quiet = if highlighted { fg } else { p.quiet };
         let count = SendMessageW(d.hwndItem, LB_GETCOUNT, 0, 0).max(0) as u32;
         let top = d.itemID == 0;
         let last = d.itemID.saturating_add(1) >= count;
@@ -461,14 +460,19 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
         if save != 0 {
             RestoreDC(a.dc, save);
         }
-        if focus && !p.high {
+        if (focus || lift > 0.0) && !p.high {
             a.round(a.rr(2, 2, w - 4, h - 4), base, base, p.accent);
         }
         let rank = parts.first().copied().unwrap_or("");
         let name = parts.get(1).copied().unwrap_or("");
         let path = parts.get(2).copied().unwrap_or("");
         a.txt(rank, 9, 0, 27, h, 13, false, quiet, CENTER);
-        a.symbol("\u{E784}", a.rr(38, 0, 19, h), 14, quiet);
+        a.symbol(
+            "\u{E784}",
+            a.rr(38, 0, 19, h),
+            14,
+            blend(quiet, if p.high { fg } else { p.accent }, lift),
+        );
         a.round(a.rr(77, (h - 31) / 2, 31, 31), base, p.card, p.line);
         let icon = icons::row(d.itemData);
         let at = a.rr(81, (h - 22) / 2, 22, 22);
@@ -497,7 +501,7 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
                 if p.high { p.text } else { p.accent },
             );
         }
-        let room = w - 119 - if picked { 116 } else { 0 };
+        let room = w - 119 - if picked && !reorder::active() { 116 } else { 0 };
         a.txt(name, 119, 9, room, 23, 13, true, fg, ONE);
         a.txt(
             path,
@@ -507,9 +511,20 @@ unsafe fn draw_row(a: &Canvas, d: &DRAWITEMSTRUCT, id: usize) {
             21,
             11,
             false,
-            if picked && p.high { fg } else { p.muted },
+            if highlighted { fg } else { p.muted },
             ONE,
         );
+        if let Some(y) = marker {
+            let line = RECT {
+                left: a.r.left + a.dx(10),
+                right: a.r.right - a.dx(10),
+                top: (y - 1).max(a.r.top),
+                bottom: (y - 1 + a.dx(2).max(2)).min(a.r.bottom),
+            };
+            if line.top < line.bottom {
+                fill(a.dc, line, p.accent);
+            }
+        }
     }
     if focus && p.high {
         a.focus(a.rr(3, 3, w - 6, h - 6));
@@ -540,7 +555,24 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
     let w = a.width();
     let h = a.height();
     if d.CtlType == ODT_LISTBOX {
-        draw_row(&a, d, id);
+        let mut buffer_dc = null_mut();
+        let buffer = if id == APPS && reorder::active() {
+            BeginBufferedPaint(
+                d.hDC,
+                &d.rcItem,
+                BPBF_COMPATIBLEBITMAP,
+                null(),
+                &mut buffer_dc,
+            )
+        } else {
+            0
+        };
+        if buffer != 0 {
+            draw_row(&Canvas { dc: buffer_dc, ..a }, d, id);
+            EndBufferedPaint(buffer, 1);
+        } else {
+            draw_row(&a, d, id);
+        }
         return 1;
     }
     let t = text(d.hwndItem);
