@@ -1197,17 +1197,15 @@ impl State {
                 self.show_profiles();
             }
             surface::Action::About => about::show(self.host, self.button, self.config.theme),
-            surface::Action::ContextMenu | surface::Action::PlacementMenu => {
+            surface::Action::ContextMenu
+            | surface::Action::PlacementMenu
+            | surface::Action::LayoutMenu => {
                 if self.visible.is_some() && IsWindowVisible(self.button) != 0 {
-                    surface::open_menu_page(
-                        self.button,
-                        &self.config,
-                        matches!(action, surface::Action::PlacementMenu),
-                        keyboard,
-                    );
+                    surface::open_menu_page(self.button, &self.config, action, keyboard);
                 }
             }
             surface::Action::Placement(placement) => self.set_widget_placement(placement),
+            surface::Action::Layout(layout) => self.set_profile_layout(layout),
             surface::Action::Exit => {
                 if self.exiting || self.may_close() {
                     self.request_exit();
@@ -1279,7 +1277,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         MENU | HOVER => {
-            with(|s| s.show_surface(m == MENU, m == MENU && wp != 0));
+            with(|s| s.show_surface(m == MENU, wp != 0));
             0
         }
         SELECT => {
@@ -1511,6 +1509,10 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         }
         WM_MOUSEHOVER => {
             PostMessageW(host, HOVER, 0, 0);
+            0
+        }
+        WM_KEYDOWN if wp == VK_UP as usize => {
+            PostMessageW(host, HOVER, 1, 0);
             0
         }
         WM_MOUSELEAVE => {

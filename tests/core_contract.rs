@@ -1,6 +1,6 @@
 use applauncher::{
     load_config, run_profile_with, save_config, save_config_if_current, valid_app_path, AppEntry,
-    Config, Profile, ProfileIcon, RunGate, Theme, WidgetPlacement,
+    Config, Profile, ProfileIcon, ProfileLayout, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -231,6 +231,23 @@ fn older_config_keeps_the_existing_right_placement() {
     let actual = load_config(&path).unwrap();
     assert_eq!(actual.widget_placement, WidgetPlacement::Right);
     assert_eq!(actual.profiles, config.profiles);
+}
+
+#[test]
+fn profile_layout_defaults_to_list_and_round_trips() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let mut json = serde_json::to_value(configured()).unwrap();
+    json.as_object_mut().unwrap().remove("profile_layout");
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let mut config = load_config(&path).unwrap();
+    assert_eq!(config.profile_layout, ProfileLayout::List);
+
+    for layout in [ProfileLayout::Grid, ProfileLayout::List] {
+        config.profile_layout = layout;
+        save_config(&path, &config).unwrap();
+        assert_eq!(load_config(&path).unwrap(), config);
+    }
 }
 
 #[test]

@@ -139,19 +139,39 @@ impl Canvas {
     unsafe fn setting_row(&self, id: usize) {
         let save = SaveDC(self.dc);
         let mut r = self.r;
-        let upper = matches!(id, STARTUP | AUTOSTART_LABEL | THEME | THEME_LABEL);
+        let upper = matches!(
+            id,
+            STARTUP
+                | AUTOSTART_LABEL
+                | THEME
+                | THEME_LABEL
+                | PROFILE_LAYOUT_LABEL
+                | PROFILE_LAYOUT_VALUE
+        );
         if save != 0 {
             IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
             // Only the outside corners of a settings card are exposed.
             let join = corners::radius(self.d);
-            if matches!(id, AUTOSTART_LABEL | PLACE | THEME_LABEL | LANGUAGE_LABEL) {
+            if matches!(
+                id,
+                AUTOSTART_LABEL | PLACE | THEME_LABEL | LANGUAGE_LABEL | PROFILE_LAYOUT_LABEL
+            ) {
                 r.right += join;
             } else {
                 r.left -= join;
             }
             if upper {
                 r.bottom += join;
-            } else if matches!(id, PLACE | PLACE_VALUE | LANGUAGE_LABEL | LANGUAGE_VALUE) {
+            }
+            if matches!(
+                id,
+                PLACE
+                    | PLACE_VALUE
+                    | LANGUAGE_LABEL
+                    | LANGUAGE_VALUE
+                    | PROFILE_LAYOUT_LABEL
+                    | PROFILE_LAYOUT_VALUE
+            ) {
                 r.top -= join;
             }
         }
@@ -592,7 +612,10 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 hot,
             );
             return 1;
-        } else if matches!(id, THEME | PLACE_VALUE | LANGUAGE_VALUE) {
+        } else if matches!(
+            id,
+            THEME | PLACE_VALUE | LANGUAGE_VALUE | PROFILE_LAYOUT_VALUE
+        ) {
             a.setting_row(id);
             a.round(
                 a.rr(5, (h - 34) / 2, w - 18, 34),
@@ -770,7 +793,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             a.txt(&t, 16, 6, w - 32, h - 12, 14, false, p.muted, CENTER);
         }
         GENERAL_HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
-        LANGUAGE_LABEL => {
+        LANGUAGE_LABEL | PROFILE_LAYOUT_LABEL => {
             a.setting_row(id);
             a.txt(&t, 13, 0, w - 22, h, 14, true, p.text, ONE);
         }

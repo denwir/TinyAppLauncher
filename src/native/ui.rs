@@ -57,6 +57,13 @@ const APPEARANCE: usize = 58;
 const PLACE_VALUE: usize = 59;
 const LANGUAGE_LABEL: usize = 72;
 const LANGUAGE_VALUE: usize = 73;
+const PROFILE_LAYOUT_LABEL: usize = 74;
+const PROFILE_LAYOUT_VALUE: usize = 75;
+pub(super) const PROFILE_LAYOUT_TITLE: Text = ("Вид панели профилей", "Profile panel layout");
+pub(super) const PROFILE_LAYOUTS: [(ProfileLayout, Text); 2] = [
+    (ProfileLayout::List, ("Список", "List")),
+    (ProfileLayout::Grid, ("Матрица", "Grid")),
+];
 const LANGUAGES: [(Language, &str); 2] = [
     (Language::Russian, "Русский"),
     (Language::English, "English"),
@@ -199,6 +206,8 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     ),
     (THEME_LABEL, "STATIC", ("Тема", "Theme"), LABEL),
     (THEME, "BUTTON", ("Как в Windows", "Windows default"), BTN),
+    (PROFILE_LAYOUT_LABEL, "STATIC", PROFILE_LAYOUT_TITLE, LABEL),
+    (PROFILE_LAYOUT_VALUE, "BUTTON", ("Список", "List"), BTN),
     (
         LANGUAGE_LABEL,
         "STATIC",
@@ -660,16 +669,18 @@ impl State {
         } else {
             pos(TITLE, x, 20, area, 46);
             pos(DESC, x, 69, area, 24);
-            pos(SECTION, x, 106, area, 24);
-            pos(AUTOSTART_LABEL, x, 136, area - 98, 62);
-            pos(STARTUP, width - 125, 136, 98, 62);
-            pos(PLACE, x, 198, area - 172, 62);
-            pos(PLACE_VALUE, width - 199, 198, 172, 62);
-            pos(APPEARANCE, x, 268, area, 26);
-            pos(THEME_LABEL, x, 300, area - 152, 56);
-            pos(THEME, width - 179, 300, 152, 56);
-            pos(LANGUAGE_LABEL, x, 356, area - 152, 50);
-            pos(LANGUAGE_VALUE, width - 179, 356, 152, 50);
+            pos(SECTION, x, 99, area, 24);
+            pos(AUTOSTART_LABEL, x, 124, area - 98, 56);
+            pos(STARTUP, width - 125, 124, 98, 56);
+            pos(PLACE, x, 180, area - 172, 56);
+            pos(PLACE_VALUE, width - 199, 180, 172, 56);
+            pos(APPEARANCE, x, 241, area, 26);
+            pos(THEME_LABEL, x, 270, area - 152, 56);
+            pos(THEME, width - 179, 270, 152, 56);
+            pos(PROFILE_LAYOUT_LABEL, x, 326, area - 152, 40);
+            pos(PROFILE_LAYOUT_VALUE, width - 179, 326, 152, 40);
+            pos(LANGUAGE_LABEL, x, 366, area - 152, 40);
+            pos(LANGUAGE_VALUE, width - 179, 366, 152, 40);
             if foot >= 436 {
                 pos(GENERAL_HINT, x, 412, area, 24);
             }
@@ -933,6 +944,13 @@ impl State {
                     .map_or(tr!("Справа", "Right"), |(_, label)| localize(*label)),
             ),
             (
+                PROFILE_LAYOUT_VALUE,
+                PROFILE_LAYOUTS
+                    .iter()
+                    .find(|(layout, _)| *layout == self.draft.profile_layout)
+                    .map_or(tr!("Список", "List"), |(_, label)| localize(*label)),
+            ),
+            (
                 EMPTY,
                 if editable {
                     tr!("Профилей пока нет", "No profiles yet")
@@ -961,6 +979,7 @@ impl State {
             ADD_APP,
             STARTUP,
             PLACE_VALUE,
+            PROFILE_LAYOUT_VALUE,
             THEME,
             LANGUAGE_VALUE,
             SAVE,
@@ -1018,21 +1037,43 @@ impl State {
             )
     }
     pub(super) unsafe fn set_widget_placement(&mut self, placement: WidgetPlacement) {
+        let mut saved = self.config.clone();
+        saved.widget_placement = placement;
+        let changed = saved != self.config;
+        if self.save_widget_choice(saved) {
+            self.draft.widget_placement = placement;
+            if changed {
+                request_recheck();
+            }
+            self.refresh_widget_choice();
+        }
+    }
+
+    pub(super) unsafe fn set_profile_layout(&mut self, layout: ProfileLayout) {
+        let mut saved = self.config.clone();
+        saved.profile_layout = layout;
+        if self.save_widget_choice(saved) {
+            self.draft.profile_layout = layout;
+            self.refresh_widget_choice();
+        }
+    }
+
+    unsafe fn save_widget_choice(&mut self, saved: Config) -> bool {
         if self.load_error.is_some() {
             self.open();
-            return;
+            return false;
         }
-        if self.config.widget_placement != placement {
-            let mut saved = self.config.clone();
-            saved.widget_placement = placement;
+        if self.config != saved {
             if let Err(message) = save_config_if_current(&self.path, &self.config, &saved) {
                 error(self.host, &message);
-                return;
+                return false;
             }
             self.config = saved;
-            request_recheck();
         }
-        self.draft.widget_placement = placement;
+        true
+    }
+
+    unsafe fn refresh_widget_choice(&mut self) {
         if self.ready {
             self.update_page();
             self.layout();
@@ -1082,6 +1123,7 @@ impl State {
             return;
         }
         let placement_changed = self.config.widget_placement != self.draft.widget_placement;
+        let layout_changed = self.config.profile_layout != self.draft.profile_layout;
         let language_changed = self.config.language != self.draft.language;
         self.config = self.draft.clone();
         if language_changed {
@@ -1097,6 +1139,9 @@ impl State {
         }
         if placement_changed {
             request_recheck();
+        }
+        if layout_changed {
+            surface::close();
         }
         self.refresh();
         match launch::startup(enabled, change) {
@@ -1357,6 +1402,23 @@ impl State {
                     selected.checked_sub(64).and_then(|i| PLACEMENTS.get(i))
                 {
                     self.draft.widget_placement = *position;
+                    self.set_status("");
+                    self.update_page();
+                    self.layout();
+                }
+            }
+            PROFILE_LAYOUT_VALUE => {
+                let items =
+                    std::array::from_fn::<_, { PROFILE_LAYOUTS.len() }, _>(|i| menu::Item {
+                        checked: self.draft.profile_layout == PROFILE_LAYOUTS[i].0,
+                        ..menu::Item::new(64 + i, localize(PROFILE_LAYOUTS[i].1))
+                    });
+                let selected = menu::track(self.host, self.ctl(PROFILE_LAYOUT_VALUE), &items);
+                if let Some((layout, _)) = selected
+                    .checked_sub(64)
+                    .and_then(|i| PROFILE_LAYOUTS.get(i))
+                {
+                    self.draft.profile_layout = *layout;
                     self.set_status("");
                     self.update_page();
                     self.layout();

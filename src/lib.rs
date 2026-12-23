@@ -97,6 +97,14 @@ pub enum WidgetPlacement {
     NextToIcons,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileLayout {
+    #[default]
+    List,
+    Grid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -110,6 +118,8 @@ pub struct Config {
     pub language: Language,
     #[serde(default)]
     pub widget_placement: WidgetPlacement,
+    #[serde(default)]
+    pub profile_layout: ProfileLayout,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -121,6 +131,7 @@ impl Default for Config {
             theme: Theme::System,
             language: Language::Russian,
             widget_placement: WidgetPlacement::default(),
+            profile_layout: ProfileLayout::List,
         }
     }
 }

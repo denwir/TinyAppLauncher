@@ -2,7 +2,11 @@
 //! children retain MSAA/UIA names even though their chrome is drawn by the app.
 use super::*;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, ODS_FOCUS,
+    ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRANSPARENT, TTM_ADDTOOLW,
+    TTM_SETMAXTIPWIDTH, TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -10,9 +14,16 @@ pub(super) enum Action {
     ContextMenu,
     PlacementMenu,
     Placement(WidgetPlacement),
+    LayoutMenu,
+    Layout(ProfileLayout),
     About,
     Exit,
     Profile(u64),
+}
+impl Action {
+    fn opens_submenu(self) -> bool {
+        matches!(self, Self::PlacementMenu | Self::LayoutMenu)
+    }
 }
 #[derive(Clone)]
 struct Row {
@@ -33,7 +44,7 @@ struct Submenu {
     hwnd: HWND,
     frame: HWND,
     trigger: HWND,
-    rows: [Row; 4],
+    rows: Vec<Row>,
 }
 struct Fly {
     hwnd: HWND,
@@ -62,6 +73,11 @@ struct Fly {
     previous_foreground: HWND,
     inactive_ticks: u8,
     placement: WidgetPlacement,
+    profile_layout: ProfileLayout,
+    columns: usize,
+    grid: bool,
+    tooltip: HWND,
+    tooltip_labels: Vec<Vec<u16>>,
     submenu: Option<Submenu>,
 }
 impl Fly {
@@ -106,6 +122,7 @@ pub(super) unsafe fn contrast() -> bool {
 #[derive(Clone, Copy)]
 struct Colors {
     bg: u32,
+    tile: u32,
     active: u32,
     text: u32,
     accent: u32,
@@ -117,6 +134,7 @@ unsafe fn colors(theme: Theme, menu: bool) -> Colors {
     if contrast() {
         return Colors {
             bg: GetSysColor(COLOR_WINDOW),
+            tile: GetSysColor(COLOR_WINDOW),
             active: GetSysColor(COLOR_HIGHLIGHT),
             text: GetSysColor(COLOR_WINDOWTEXT),
             accent: GetSysColor(COLOR_WINDOWTEXT),
@@ -147,6 +165,7 @@ unsafe fn colors(theme: Theme, menu: bool) -> Colors {
     let mut palette = if dark {
         Colors {
             bg: rgb(26, 37, 54),
+            tile: rgb(29, 41, 59),
             active: rgb(41, 66, 74),
             text: rgb(234, 241, 250),
             accent: rgb(131, 234, 212),
@@ -157,6 +176,7 @@ unsafe fn colors(theme: Theme, menu: bool) -> Colors {
     } else {
         Colors {
             bg: rgb(245, 247, 251),
+            tile: rgb(255, 255, 255),
             active: rgb(220, 238, 234),
             text: rgb(24, 38, 60),
             accent: rgb(17, 115, 102),
@@ -211,6 +231,7 @@ enum Page {
     Profiles,
     Context,
     Placement,
+    Layout,
 }
 impl Page {
     fn is_menu(self) -> bool {
@@ -220,7 +241,7 @@ impl Page {
     fn separator_before(self) -> usize {
         match self {
             Self::Context => 3,
-            Self::Placement => 1,
+            Self::Placement | Self::Layout => 1,
             Self::Profiles => usize::MAX,
         }
     }
@@ -244,13 +265,18 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
                 "\u{E740}",
                 Action::PlacementMenu,
             ),
+            r(
+                localize(ui::PROFILE_LAYOUT_TITLE),
+                "\u{E80A}",
+                Action::LayoutMenu,
+            ),
             r(tr!("О программе", "About"), "\u{E946}", Action::About),
             r(tr!("Выход", "Exit"), "\u{E8BB}", Action::Exit),
         ];
     }
-    if page == Page::Placement {
+    if matches!(page, Page::Placement | Page::Layout) {
         return std::iter::once(r(tr!("Назад", "Back"), "\u{E72B}", Action::ContextMenu))
-            .chain(placement_rows(c.widget_placement))
+            .chain(page.choices(c.widget_placement, c.profile_layout))
             .collect();
     }
     if c.profiles.is_empty() {
@@ -275,17 +301,35 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
         })
         .collect()
 }
-fn placement_rows(selected: WidgetPlacement) -> [Row; 4] {
-    ui::PLACEMENTS.map(|(placement, name)| Row {
+fn choice_row(action: Action, name: Text, selected: bool) -> Row {
+    Row {
         name: localize(name).into(),
-        icon: if placement == selected {
-            "\u{E73E}"
+        icon: if selected { "\u{E73E}" } else { "" },
+        marker: selected.then_some(tr!("Выбрано", "Selected")),
+        action,
+    }
+}
+
+impl Page {
+    fn choices(self, placement: WidgetPlacement, layout: ProfileLayout) -> Vec<Row> {
+        if self == Self::Layout {
+            ui::PROFILE_LAYOUTS
+                .map(|(value, name)| choice_row(Action::Layout(value), name, value == layout))
+                .into()
         } else {
-            ""
-        },
-        marker: (placement == selected).then_some(tr!("Выбрано", "Selected")),
-        action: Action::Placement(placement),
-    })
+            ui::PLACEMENTS
+                .map(|(value, name)| choice_row(Action::Placement(value), name, value == placement))
+                .into()
+        }
+    }
+
+    fn for_menu(action: Action) -> Self {
+        match action {
+            Action::PlacementMenu => Self::Placement,
+            Action::LayoutMenu => Self::Layout,
+            _ => Self::Context,
+        }
+    }
 }
 
 pub(super) unsafe fn close() {
@@ -303,6 +347,9 @@ unsafe fn dismiss(restore_focus: bool) {
             SetForegroundWindow(f.previous_foreground);
         }
         KillTimer(f.hwnd, 1);
+        if !f.tooltip.is_null() {
+            DestroyWindow(f.tooltip);
+        }
         if let Some(submenu) = f.submenu {
             DestroyWindow(submenu.hwnd);
         }
@@ -398,18 +445,30 @@ unsafe fn close_submenu() {
 }
 
 unsafe fn open_submenu(trigger: HWND) {
-    let Some((parent, dpi, font, placement, colors)) = FLY.with(|v| {
+    let Some((parent, dpi, font, page, rows, colors)) = FLY.with(|v| {
         let state = v.borrow();
         let f = state.as_ref()?;
-        (f.page == Page::Context
+        let action = row_for_id(f, GetDlgCtrlID(trigger) as usize)?.action;
+        if f.page == Page::Context
             && f.hot == trigger
             && f.submenu.is_none()
             && f.gen == EPOCH.load(Ordering::Acquire)
             && !DIRTY_GEOMETRY.load(Ordering::Acquire)
             && f.recheck_deadline.is_none()
-            && row_for_id(f, GetDlgCtrlID(trigger) as usize)
-                .is_some_and(|r| matches!(r.action, Action::PlacementMenu)))
-        .then_some((f.hwnd, f.dpi, f.font, f.placement, f.colors))
+            && action.opens_submenu()
+        {
+            let page = Page::for_menu(action);
+            Some((
+                f.hwnd,
+                f.dpi,
+                f.font,
+                page,
+                page.choices(f.placement, f.profile_layout),
+                f.colors,
+            ))
+        } else {
+            None
+        }
     }) else {
         return;
     };
@@ -430,7 +489,6 @@ unsafe fn open_submenu(trigger: HWND) {
     {
         return;
     }
-    let rows = placement_rows(placement);
     let width = px(182, dpi);
     let inset = px(6, dpi);
     let row_height = px(28, dpi);
@@ -450,7 +508,12 @@ unsafe fn open_submenu(trigger: HWND) {
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         w(SURFACE).as_ptr(),
-        w(tr!("Положение виджета", "Widget placement")).as_ptr(),
+        w(if page == Page::Layout {
+            localize(ui::PROFILE_LAYOUT_TITLE)
+        } else {
+            tr!("Положение виджета", "Widget placement")
+        })
+        .as_ptr(),
         WS_POPUP | WS_CLIPCHILDREN,
         x,
         (row.top - inset).clamp(work.top, work.bottom - height),
@@ -535,7 +598,7 @@ unsafe extern "system" fn menu_button_proc(
                     v.borrow().as_ref().is_some_and(|f| {
                         f.page == Page::Context
                             && row_for_id(f, GetDlgCtrlID(h) as usize)
-                                .is_some_and(|r| matches!(r.action, Action::PlacementMenu))
+                                .is_some_and(|r| r.action.opens_submenu())
                     })
                 }) {
                     SetTimer(h, SUBMENU_HOVER_TIMER, 200, None);
@@ -589,12 +652,21 @@ unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT, menu:
 // Number of live child controls is bounded by the current monitor work area.
 unsafe fn children() {
     let prev = FLY.with(|v| {
-        v.borrow_mut()
-            .as_mut()
-            .map(|f| std::mem::take(&mut f.children))
+        let mut state = v.borrow_mut();
+        let f = state.as_mut()?;
+        Some((
+            std::mem::take(&mut f.children),
+            std::mem::replace(&mut f.tooltip, null_mut()),
+            std::mem::take(&mut f.tooltip_labels),
+        ))
     });
-    for b in prev.into_iter().flatten() {
-        DestroyWindow(b);
+    if let Some((buttons, tooltip, _labels)) = prev {
+        if !tooltip.is_null() {
+            DestroyWindow(tooltip);
+        }
+        for b in buttons {
+            DestroyWindow(b);
+        }
     }
     let specs = FLY.with(|v| {
         let v = v.borrow();
@@ -604,7 +676,13 @@ unsafe fn children() {
         GetClientRect(f.hwnd, &mut client);
         let menu = f.page.is_menu();
         let inset = u(if menu { 6 } else { 9 });
-        let row_height = u(if menu { 28 } else { 35 });
+        let row_height = u(if menu {
+            28
+        } else if f.grid {
+            80
+        } else {
+            35
+        });
         let mut top = if menu { inset } else { u(34) };
         let mut out = vec![];
         for (i, row) in f.rows.iter().skip(f.start).take(f.capacity).enumerate() {
@@ -613,14 +691,19 @@ unsafe fn children() {
                     top = line + u(4);
                 }
             }
+            let column = (i % f.columns) as i32;
+            let columns = f.columns as i32;
+            let width = client.right - 2 * inset;
             let rect = RECT {
-                left: inset,
-                right: client.right - inset,
+                left: inset + width * column / columns,
+                right: inset + width * (column + 1) / columns - if f.grid { u(4) } else { 0 },
                 top,
-                bottom: top + row_height,
+                bottom: top + row_height - if f.grid { u(4) } else { 0 },
             };
             out.push((FIRST + i, row.accessible_name(), rect));
-            top += row_height;
+            if (i + 1) % f.columns == 0 || f.start + i + 1 == f.rows.len() {
+                top += row_height;
+            }
         }
         if f.capacity < f.rows.len() {
             let middle = client.right / 2;
@@ -662,9 +745,90 @@ unsafe fn children() {
         close();
         return;
     }
+    let first = bs.first().copied();
     FLY.with(|v| {
         if let Some(f) = v.borrow_mut().as_mut() {
             f.children = bs;
+        }
+    });
+    grid_tooltips();
+    if GetForegroundWindow() == h {
+        if let Some(first) = first {
+            SetFocus(first);
+        }
+    }
+}
+
+unsafe fn grid_tooltips() {
+    let Some((h, dpi, mut tools)) = FLY.with(|v| {
+        let state = v.borrow();
+        let f = state.as_ref().filter(|f| f.grid)?;
+        let dc = GetDC(f.hwnd);
+        if dc.is_null() {
+            return None;
+        }
+        let previous = SelectObject(dc, f.font);
+        let tools: Vec<_> = f
+            .children
+            .iter()
+            .filter_map(|&button| {
+                let row = row_for_id(f, GetDlgCtrlID(button) as usize)?;
+                let name = w(&row.name);
+                let mut size = SIZE::default();
+                let mut rect = RECT::default();
+                (GetClientRect(button, &mut rect) != 0
+                    && GetTextExtentPoint32W(dc, name.as_ptr(), (name.len() - 1) as i32, &mut size)
+                        != 0
+                    && size.cx > rect.right - px(4, f.dpi) * 2)
+                    .then_some((button, name))
+            })
+            .collect();
+        SelectObject(dc, previous);
+        ReleaseDC(f.hwnd, dc);
+        (!tools.is_empty()).then_some((f.hwnd, f.dpi, tools))
+    }) else {
+        return;
+    };
+    if InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_WIN95_CLASSES,
+    }) == 0
+    {
+        return;
+    }
+    let tooltip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_NOPREFIX,
+        0,
+        0,
+        0,
+        0,
+        h,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if tooltip.is_null() {
+        return;
+    }
+    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, px(296, dpi) as isize);
+    for (button, name) in &mut tools {
+        let info = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_IDISHWND | TTF_SUBCLASS | TTF_TRANSPARENT,
+            hwnd: h,
+            uId: *button as usize,
+            lpszText: name.as_mut_ptr(),
+            ..Default::default()
+        };
+        SendMessageW(tooltip, TTM_ADDTOOLW, 0, &info as *const _ as isize);
+    }
+    FLY.with(|v| {
+        if let Some(f) = v.borrow_mut().as_mut() {
+            f.tooltip = tooltip;
+            f.tooltip_labels = tools.into_iter().map(|(_, name)| name).collect();
         }
     });
 }
@@ -674,7 +838,7 @@ pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool, keyboard: bool) {
     if FLY.with(|v| {
         v.borrow()
             .as_ref()
-            .is_some_and(|f| f.page.is_menu() || !menu)
+            .is_some_and(|f| f.page.is_menu() || (!menu && !keyboard))
     }) {
         return;
     }
@@ -686,17 +850,8 @@ pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool, keyboard: bool) {
     );
 }
 
-pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, placement: bool, keyboard: bool) {
-    show(
-        badge,
-        c,
-        if placement {
-            Page::Placement
-        } else {
-            Page::Context
-        },
-        keyboard,
-    );
+pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, action: Action, keyboard: bool) {
+    show(badge, c, Page::for_menu(action), keyboard);
 }
 
 unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
@@ -719,11 +874,39 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     let u = |n| px(n, dpi);
     let rows = make_rows(c, page);
     let room = (anchor.top - mi.rcWork.top - u(12)).min(mi.rcWork.bottom - mi.rcWork.top);
-    let width = u(if menu { 204 } else { 296 });
+    let grid = !menu && !c.profiles.is_empty() && c.profile_layout == ProfileLayout::Grid;
+    let work_width = mi.rcWork.right - mi.rcWork.left;
+    let width = if grid {
+        u(296).min(work_width)
+    } else {
+        u(if menu { 220 } else { 296 })
+    };
     let inset = u(if menu { 6 } else { 9 });
     let head = if menu { inset } else { u(34) };
-    let row_height = u(if menu { 28 } else { 35 });
-    let capacity = if menu && head + row_height * rows.len() as i32 + inset + u(4) * 2 <= room {
+    let row_height = u(if menu {
+        28
+    } else if grid {
+        80
+    } else {
+        35
+    });
+    let columns = if grid {
+        (((width - 2 * inset) / u(86)).clamp(1, 3) as usize).min(rows.len())
+    } else {
+        1
+    };
+    let capacity = if grid {
+        let visible = ((room - head - inset) / row_height).clamp(0, 10) as usize;
+        if rows.len().div_ceil(columns) <= visible {
+            rows.len()
+        } else {
+            let visible = ((room - head - inset - u(32)) / row_height).clamp(0, 10) as usize;
+            if visible == 0 {
+                return;
+            }
+            visible * columns
+        }
+    } else if menu && head + row_height * rows.len() as i32 + inset + u(4) * 2 <= room {
         rows.len()
     } else {
         ((room - head - u(50)) / row_height).clamp(1, 10) as usize
@@ -731,14 +914,14 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     let separator = (menu && rows.len() <= capacity)
         .then(|| head + row_height * page.separator_before() as i32 + u(4));
     let height = head
-        + row_height * rows.len().min(capacity) as i32
+        + row_height * rows.len().min(capacity).div_ceil(columns) as i32
         + inset
         + if separator.is_some() { u(4) * 2 } else { 0 }
         + if rows.len() > capacity { u(32) } else { 0 };
-    if height > room || width > mi.rcWork.right - mi.rcWork.left {
+    if height > room || width > work_width || (grid && width < u(86) + 2 * inset) {
         return;
     }
-    let initial = if keyboard && page == Page::Placement {
+    let initial = if keyboard && matches!(page, Page::Placement | Page::Layout) {
         rows.iter()
             .take(capacity)
             .position(|r| r.marker.is_some())
@@ -749,8 +932,9 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     let x =
         ((anchor.left + anchor.right - width) / 2).clamp(mi.rcWork.left, mi.rcWork.right - width);
     let y = (anchor.top.min(mi.rcWork.bottom) - u(5) - height).max(mi.rcWork.top);
+    let activate = menu || (grid && keyboard);
     let h = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if menu { 0 } else { WS_EX_NOACTIVATE },
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if menu || grid { 0 } else { WS_EX_NOACTIVATE },
         w(SURFACE).as_ptr(),
         w(if menu {
             "AppLauncher"
@@ -776,13 +960,23 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     let fg = if menu {
         typography::font("Segoe UI Variable Text", 12, FW_NORMAL as i32, dpi)
     } else {
-        typography::font(typography::TEXT, 14, FW_NORMAL as i32, dpi)
+        typography::font(
+            typography::TEXT,
+            if grid { 12 } else { 14 },
+            FW_NORMAL as i32,
+            dpi,
+        )
     };
     let header = typography::font(typography::TEXT, 11, FW_BOLD as i32, dpi);
     let symbols = if menu {
         typography::font(typography::SYMBOLS, 14, FW_NORMAL as i32, dpi)
     } else {
-        typography::font(typography::SYMBOLS, 16, FW_NORMAL as i32, dpi)
+        typography::font(
+            typography::SYMBOLS,
+            if grid { 26 } else { 16 },
+            FW_NORMAL as i32,
+            dpi,
+        )
     };
     FLY.with(|v| {
         *v.borrow_mut() = Some(Fly {
@@ -817,6 +1011,11 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
             previous_foreground: GetForegroundWindow(),
             inactive_ticks: 0,
             placement: c.widget_placement,
+            profile_layout: c.profile_layout,
+            columns,
+            grid,
+            tooltip: null_mut(),
+            tooltip_labels: vec![],
             submenu: None,
         })
     });
@@ -828,10 +1027,11 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     if !frame.is_null() {
         ShowWindow(frame, SW_SHOWNOACTIVATE);
     }
-    if menu && SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+    if activate && SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
         FLY.with(|v| {
             if let Some(f) = v.borrow_mut().as_mut() {
                 f.was_active = true;
+                f.hold = keyboard;
             }
         });
         let b = GetDlgItem(h, initial as i32);
@@ -871,11 +1071,35 @@ unsafe fn fire(id: usize) {
     match act {
         Some(None) => children(),
         Some(Some((action, keyboard))) => {
-            dismiss(matches!(action, Action::Placement(_)));
+            dismiss(matches!(action, Action::Placement(_) | Action::Layout(_)));
             NEXT.set(Some((action, current, keyboard)));
             PostMessageW(MAIN.load(Ordering::Acquire) as HWND, SELECT, 0, 0);
         }
         None => (),
+    }
+}
+
+unsafe fn scroll_grid(delta: i16) {
+    let changed = FLY.with(|v| {
+        let mut state = v.borrow_mut();
+        let Some(f) = state.as_mut().filter(|f| {
+            f.grid
+                && f.gen == EPOCH.load(Ordering::Acquire)
+                && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                && f.recheck_deadline.is_none()
+        }) else {
+            return false;
+        };
+        let old = f.start;
+        if delta > 0 {
+            f.start = f.start.saturating_sub(f.columns);
+        } else if delta < 0 && f.start + f.capacity < f.rows.len() {
+            f.start += f.columns;
+        }
+        old != f.start
+    });
+    if changed {
+        children();
     }
 }
 fn row_for_id(f: &Fly, id: usize) -> Option<&Row> {
@@ -969,9 +1193,11 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN {
         return false;
     }
-    let Some((h, page, start)) =
-        FLY.with(|v| v.borrow().as_ref().map(|f| (f.hwnd, f.page, f.start)))
-    else {
+    let Some((h, page, start, grid)) = FLY.with(|v| {
+        v.borrow()
+            .as_ref()
+            .map(|f| (f.hwnd, f.page, f.start, f.grid))
+    }) else {
         return false;
     };
     if msg.hwnd != h && IsChild(h, msg.hwnd) == 0 {
@@ -982,10 +1208,42 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
         close();
         return true;
     }
+    if grid && matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+        let next = FLY.with(|v| {
+            let mut state = v.borrow_mut();
+            let f = state.as_mut()?;
+            if f.gen != EPOCH.load(Ordering::Acquire)
+                || DIRTY_GEOMETRY.load(Ordering::Acquire)
+                || f.recheck_deadline.is_some()
+            {
+                return None;
+            }
+            let id = GetDlgCtrlID(GetFocus()) as usize;
+            let index = f.start + id.saturating_sub(FIRST);
+            let next = grid_neighbor(index, f.columns, f.rows.len(), key)?;
+            let old = f.start;
+            if next < f.start {
+                f.start -= f.columns;
+            } else if next >= f.start + f.capacity {
+                f.start += f.columns;
+            }
+            Some((FIRST + next - f.start, old != f.start))
+        });
+        if let Some((id, changed)) = next {
+            if changed {
+                children();
+            }
+            let button = GetDlgItem(h, id as i32);
+            if !button.is_null() {
+                SetFocus(button);
+            }
+        }
+        return true;
+    }
     close_submenu();
     if page.is_menu() && matches!(key, VK_LEFT | VK_RIGHT) {
         menu_input(null_mut(), true);
-        if key == VK_LEFT && page == Page::Placement && start == 0 {
+        if key == VK_LEFT && matches!(page, Page::Placement | Page::Layout) && start == 0 {
             fire(FIRST);
         } else if key == VK_RIGHT
             && page == Page::Context
@@ -994,7 +1252,7 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
                     let id = GetDlgCtrlID(GetFocus()) as usize;
                     id.checked_sub(FIRST)
                         .and_then(|i| f.rows.get(f.start + i))
-                        .is_some_and(|r| matches!(r.action, Action::PlacementMenu))
+                        .is_some_and(|r| r.action.opens_submenu())
                 })
             })
         {
@@ -1046,6 +1304,17 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
         menu_input(null_mut(), true);
     }
     false
+}
+
+fn grid_neighbor(index: usize, columns: usize, count: usize, key: u16) -> Option<usize> {
+    let next = match key {
+        VK_LEFT if !index.is_multiple_of(columns) => index - 1,
+        VK_RIGHT if index % columns + 1 < columns => index + 1,
+        VK_UP => index.checked_sub(columns)?,
+        VK_DOWN if (index / columns + 1) * columns < count => (index + columns).min(count - 1),
+        _ => return None,
+    };
+    (next < count).then_some(next)
 }
 pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
@@ -1114,7 +1383,8 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let expanded = f.submenu.as_ref().is_some_and(|s| s.trigger == d.hwndItem);
                     let active = hot || focus || pressed || expanded;
                     fill(d.hDC, &r, p.bg);
-                    if active {
+                    let tile = f.grid && row.is_some();
+                    if active || tile {
                         let border = corners::focus_border(
                             focus,
                             p.active,
@@ -1122,7 +1392,9 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             p.accent,
                             p.selected,
                         );
-                        corners::control(d.hDC, r, f.dpi, p.bg, p.active, border);
+                        let background = if active { p.active } else { p.tile };
+                        let border = if active { border } else { background };
+                        corners::control(d.hDC, r, f.dpi, p.bg, background, border);
                     }
                     let (name, ico) =
                         row.map(|r| (r.name.as_str(), r.icon))
@@ -1131,8 +1403,51 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                             } else {
                                 (tr!("Далее", "Next"), "\u{E72A}")
                             });
-                    let trailing = if row.is_some_and(|r| matches!(r.action, Action::PlacementMenu))
-                    {
+                    if tile {
+                        let foreground = if active { p.selected } else { p.accent };
+                        label(
+                            d.hDC,
+                            ico,
+                            RECT {
+                                top: r.top + u(12),
+                                bottom: r.top + u(43),
+                                ..r
+                            },
+                            f.symbols,
+                            foreground,
+                            DT_CENTER,
+                        );
+                        label(
+                            d.hDC,
+                            name,
+                            RECT {
+                                left: r.left + u(4),
+                                right: r.right - u(4),
+                                top: r.top + u(48),
+                                ..r
+                            },
+                            f.font,
+                            if active { p.selected } else { p.text },
+                            DT_CENTER,
+                        );
+                        if marker.is_some() {
+                            label(
+                                d.hDC,
+                                "★",
+                                RECT {
+                                    left: r.right - u(21),
+                                    right: r.right - u(4),
+                                    bottom: r.top + u(18),
+                                    ..r
+                                },
+                                f.header_font,
+                                foreground,
+                                DT_CENTER,
+                            );
+                        }
+                        return;
+                    }
+                    let trailing = if row.is_some_and(|r| r.action.opens_submenu()) {
                         "\u{E76C}"
                     } else {
                         ""
@@ -1218,11 +1533,34 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
             timer();
             0
         }
+        WM_MOUSEWHEEL => {
+            scroll_grid((wp >> 16) as i16);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let first = FLY.with(|v| {
+                let mut state = v.borrow_mut();
+                let f = state.as_mut().filter(|f| f.hwnd == h && f.grid)?;
+                f.hold = true;
+                f.children.first().copied()
+            });
+            if let Some(first) = first {
+                SetFocus(first);
+            }
+            0
+        }
         WM_MOUSEACTIVATE => FLY.with(|v| {
-            if v.borrow()
-                .as_ref()
-                .is_some_and(|f| f.hwnd == h && f.page.is_menu())
-            {
+            if v.borrow().as_ref().is_some_and(|f| {
+                f.hwnd == h
+                    && (f.page.is_menu()
+                        || (f.grid
+                            && lp as u16 == HTCLIENT as u16
+                            && (lp >> 16) as u16 == WM_LBUTTONDOWN as u16
+                            && {
+                                let mut point = POINT::default();
+                                GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == h
+                            }))
+            }) {
                 MA_ACTIVATE as isize
             } else {
                 MA_NOACTIVATE as isize
@@ -1244,7 +1582,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     if let Some(f) = v
                         .borrow_mut()
                         .as_mut()
-                        .filter(|f| f.page.is_menu() && f.contains_window(h))
+                        .filter(|f| (f.page.is_menu() || f.grid) && f.contains_window(h))
                     {
                         f.was_active = true;
                         f.inactive_ticks = 0;
@@ -1264,6 +1602,34 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_arrows_respect_row_edges_and_the_incomplete_last_row() {
+        assert_eq!(grid_neighbor(2, 3, 5, VK_RIGHT), None);
+        assert_eq!(grid_neighbor(3, 3, 5, VK_LEFT), None);
+        assert_eq!(grid_neighbor(2, 3, 5, VK_DOWN), Some(4));
+        assert_eq!(grid_neighbor(4, 3, 5, VK_UP), Some(1));
+        assert_eq!(grid_neighbor(4, 3, 5, VK_DOWN), None);
+    }
+
+    #[test]
+    fn layout_menu_marks_the_saved_choice() {
+        let config = Config {
+            profile_layout: ProfileLayout::Grid,
+            ..Config::default()
+        };
+        let rows = make_rows(&config, Page::Layout);
+        assert!(matches!(
+            rows[1].action,
+            Action::Layout(ProfileLayout::List)
+        ));
+        assert!(rows[1].marker.is_none());
+        assert!(matches!(
+            rows[2].action,
+            Action::Layout(ProfileLayout::Grid)
+        ));
+        assert!(rows[2].marker.is_some());
+    }
 
     #[test]
     fn selected_profile_icon_keeps_the_primary_marker_and_default_fallback() {
