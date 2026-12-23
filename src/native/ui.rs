@@ -363,7 +363,11 @@ unsafe extern "system" fn app_list_proc(
             SendMessageW(
                 GetParent(h),
                 WM_COMMAND,
-                if wp == VK_UP as usize { 23 } else { 24 },
+                if wp == VK_UP as usize {
+                    ROW_UP
+                } else {
+                    ROW_DOWN
+                },
                 0,
             );
             return 0;
@@ -912,7 +916,7 @@ impl State {
                 PROFILE_LAYOUT_VALUE,
                 PROFILE_LAYOUTS
                     .iter()
-                    .find(|(layout, _)| *layout == self.draft.profile_layout)
+                    .find(|(layout, _)| *layout == self.draft_layout)
                     .map_or(tr!("Список", "List"), |(_, label)| localize(*label)),
             ),
             (
@@ -981,6 +985,7 @@ impl State {
     }
     pub(super) unsafe fn reset_draft(&mut self) {
         self.draft = self.config.clone();
+        self.draft_layout = self.profile_layout;
         self.sel = self
             .draft
             .primary
@@ -992,7 +997,7 @@ impl State {
         self.refresh();
     }
     pub(super) unsafe fn may_close(&self) -> bool {
-        self.config == self.draft
+        (self.config == self.draft && self.profile_layout == self.draft_layout)
             || confirm(
                 self.host,
                 tr!(
@@ -1015,12 +1020,30 @@ impl State {
     }
 
     pub(super) unsafe fn set_profile_layout(&mut self, layout: ProfileLayout) {
-        let mut saved = self.config.clone();
-        saved.profile_layout = layout;
-        if self.save_widget_choice(saved) {
-            self.draft.profile_layout = layout;
-            self.refresh_widget_choice();
+        if self.load_error.is_some() {
+            self.open();
+            return;
         }
+        if let Err(message) = self.persist_profile_layout(layout) {
+            error(self.host, &message);
+            return;
+        }
+        self.draft_layout = layout;
+        self.refresh_widget_choice();
+    }
+
+    unsafe fn persist_profile_layout(&mut self, layout: ProfileLayout) -> Result<(), String> {
+        if self.profile_layout != layout {
+            save_profile_layout(
+                &self.path,
+                self.profile_layout,
+                layout,
+                self.config.language,
+            )?;
+            self.profile_layout = layout;
+            surface::close();
+        }
+        Ok(())
     }
 
     unsafe fn save_widget_choice(&mut self, saved: Config) -> bool {
@@ -1088,7 +1111,6 @@ impl State {
             return;
         }
         let placement_changed = self.config.widget_placement != self.draft.widget_placement;
-        let layout_changed = self.config.profile_layout != self.draft.profile_layout;
         let language_changed = self.config.language != self.draft.language;
         self.config = self.draft.clone();
         if language_changed {
@@ -1105,19 +1127,25 @@ impl State {
         if placement_changed {
             request_recheck();
         }
-        if layout_changed {
-            surface::close();
-        }
+        let layout_error = self.persist_profile_layout(self.draft_layout).err();
         self.refresh();
-        match launch::startup(enabled, change) {
-            Ok(()) => self.set_status(tr!("Настройки сохранены.", "Settings saved.")),
-            Err(message) => {
-                self.set_status(tr!(
-                    "Настройки сохранены. Автозапуск не обновлён.",
-                    "Settings saved. Could not update startup."
-                ));
-                error(self.host, &message.to_string());
-            }
+        let startup_error = launch::startup(enabled, change).err();
+        if let Some(message) = &startup_error {
+            error(self.host, &message.to_string());
+        }
+        if let Some(message) = layout_error {
+            self.set_status(tr!(
+                "Вид панели не сохранён.",
+                "Profile panel layout was not saved."
+            ));
+            error(self.host, &message);
+        } else if startup_error.is_some() {
+            self.set_status(tr!(
+                "Настройки сохранены. Автозапуск не обновлён.",
+                "Settings saved. Could not update startup."
+            ));
+        } else {
+            self.set_status(tr!("Настройки сохранены.", "Settings saved."));
         }
     }
     unsafe fn actions_menu(&self, which: usize, items: &[(usize, &str, bool)]) -> usize {
@@ -1375,7 +1403,7 @@ impl State {
             PROFILE_LAYOUT_VALUE => {
                 let items =
                     std::array::from_fn::<_, { PROFILE_LAYOUTS.len() }, _>(|i| menu::Item {
-                        checked: self.draft.profile_layout == PROFILE_LAYOUTS[i].0,
+                        checked: self.draft_layout == PROFILE_LAYOUTS[i].0,
                         ..menu::Item::new(64 + i, localize(PROFILE_LAYOUTS[i].1))
                     });
                 let selected = menu::track(self.host, self.ctl(PROFILE_LAYOUT_VALUE), &items);
@@ -1383,7 +1411,7 @@ impl State {
                     .checked_sub(64)
                     .and_then(|i| PROFILE_LAYOUTS.get(i))
                 {
-                    self.draft.profile_layout = *layout;
+                    self.draft_layout = *layout;
                     self.set_status("");
                     self.update_page();
                     self.layout();

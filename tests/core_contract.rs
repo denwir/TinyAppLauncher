@@ -1,6 +1,7 @@
 use applauncher::{
-    load_config, run_profile_with, save_config, save_config_if_current, valid_app_path, AppEntry,
-    Config, Profile, ProfileIcon, ProfileLayout, RunGate, Theme, WidgetPlacement,
+    load_config, load_profile_layout, run_profile_with, save_config, save_config_if_current,
+    save_profile_layout, valid_app_path, AppEntry, Config, Language, Profile, ProfileIcon,
+    ProfileLayout, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ fn racing() -> Profile {
 
 fn configured() -> Config {
     Config {
+        version: 1,
         primary: Some(7),
         profiles: vec![
             racing(),
@@ -41,8 +43,8 @@ fn configured() -> Config {
         ],
         startup: true,
         theme: Theme::Light,
+        language: Language::Russian,
         widget_placement: WidgetPlacement::BeforeIcons,
-        ..Config::default()
     }
 }
 
@@ -234,20 +236,31 @@ fn older_config_keeps_the_existing_right_placement() {
 }
 
 #[test]
-fn profile_layout_defaults_to_list_and_round_trips() {
+fn profile_layout_round_trips_without_changing_the_v1_config() {
     let tmp = Scratch::new();
     let path = tmp.0.join("config.json");
-    let mut json = serde_json::to_value(configured()).unwrap();
-    json.as_object_mut().unwrap().remove("profile_layout");
-    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    let mut config = load_config(&path).unwrap();
-    assert_eq!(config.profile_layout, ProfileLayout::List);
-
-    for layout in [ProfileLayout::Grid, ProfileLayout::List] {
-        config.profile_layout = layout;
-        save_config(&path, &config).unwrap();
-        assert_eq!(load_config(&path).unwrap(), config);
+    let config = configured();
+    save_config(&path, &config).unwrap();
+    let original = fs::read(&path).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert!(json.get("profile_layout").is_none());
+    assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::List);
+    for (from, to) in [
+        (ProfileLayout::List, ProfileLayout::Grid),
+        (ProfileLayout::Grid, ProfileLayout::List),
+    ] {
+        save_profile_layout(&path, from, to, config.language).unwrap();
+        assert_eq!(load_profile_layout(&path).unwrap(), to);
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
+    assert!(save_profile_layout(
+        &path,
+        ProfileLayout::Grid,
+        ProfileLayout::Grid,
+        config.language
+    )
+    .is_err());
+    assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::List);
 }
 
 #[test]

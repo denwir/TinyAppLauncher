@@ -171,6 +171,8 @@ struct State {
     path: PathBuf,
     config: Config,
     draft: Config,
+    profile_layout: ProfileLayout,
+    draft_layout: ProfileLayout,
     sel: usize,
     load_error: Option<String>,
     font: HFONT,
@@ -444,6 +446,7 @@ pub fn run() {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
         };
+        let profile_layout = load_profile_layout(&path).unwrap_or_default();
         set_language(config.language);
         let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         clean_stale_config_temp(path.parent().unwrap_or(Path::new(".")));
@@ -538,6 +541,8 @@ pub fn run() {
             icon32: ic,
             path,
             draft: config.clone(),
+            profile_layout,
+            draft_layout: profile_layout,
             config,
             sel,
             load_error,
@@ -1190,7 +1195,13 @@ impl State {
         if !hit {
             return;
         }
-        surface::open(self.button, &self.config, menu, keyboard);
+        surface::open(
+            self.button,
+            &self.config,
+            self.profile_layout,
+            menu,
+            keyboard,
+        );
     }
     unsafe fn selected(&mut self, action: surface::Action, keyboard: bool) {
         match action {
@@ -1201,9 +1212,16 @@ impl State {
             surface::Action::About => about::show(self.host, self.button, self.config.theme),
             surface::Action::ContextMenu
             | surface::Action::PlacementMenu
-            | surface::Action::LayoutMenu => {
+            | surface::Action::LayoutMenu
+            | surface::Action::Picker => {
                 if self.visible.is_some() && IsWindowVisible(self.button) != 0 {
-                    surface::open_menu_page(self.button, &self.config, action, keyboard);
+                    surface::open_menu_page(
+                        self.button,
+                        &self.config,
+                        self.profile_layout,
+                        action,
+                        keyboard,
+                    );
                 }
             }
             surface::Action::Placement(placement) => self.set_widget_placement(placement),
@@ -1279,7 +1297,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         MENU | HOVER => {
-            with(|s| s.show_surface(m == MENU, wp != 0));
+            with(|s| s.show_surface(m == MENU, m == MENU && wp != 0));
             0
         }
         SELECT => {
@@ -1511,10 +1529,6 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
         }
         WM_MOUSEHOVER => {
             PostMessageW(host, HOVER, 0, 0);
-            0
-        }
-        WM_KEYDOWN if wp == VK_UP as usize => {
-            PostMessageW(host, HOVER, 1, 0);
             0
         }
         WM_MOUSELEAVE => {

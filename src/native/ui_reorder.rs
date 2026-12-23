@@ -161,7 +161,7 @@ unsafe fn update(mut drag: Drag, point: POINT, tick: bool) {
     let next = target(drag, point, bounds);
     let changed = drag.target.map(|target| target.line) != next.map(|target| target.line);
     let animate = drag.ticking && motion::animations_allowed();
-    let lift_changed = drag.lift.is_some();
+    let lift_was_animating = drag.lift.is_some();
     let previous_line = drag.line;
     if changed || scrolled {
         drag.marker = match (drag.target, next) {
@@ -187,7 +187,7 @@ unsafe fn update(mut drag: Drag, point: POINT, tick: bool) {
     if scrolled {
         InvalidateRect(drag.list, null(), 0);
     } else {
-        if lift_changed {
+        if lift_was_animating {
             invalidate_source(drag);
         }
         if previous_line != drag.line {

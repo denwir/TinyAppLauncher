@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Profiles,
+    Picker,
     ContextMenu,
     PlacementMenu,
     Placement(WidgetPlacement),
@@ -240,14 +241,14 @@ impl Page {
 
     fn separator_before(self) -> usize {
         match self {
-            Self::Context => 3,
+            Self::Context => 4,
             Self::Placement | Self::Layout => 1,
             Self::Profiles => usize::MAX,
         }
     }
 }
 
-fn make_rows(c: &Config, page: Page) -> Vec<Row> {
+fn make_rows(c: &Config, layout: ProfileLayout, page: Page) -> Vec<Row> {
     let r = |s: &str, i, a| Row {
         name: s.to_owned(),
         icon: i,
@@ -260,6 +261,11 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
     if page == Page::Context {
         return vec![
             r(tr!("Профили", "Profiles"), "\u{E8FD}", Action::Profiles),
+            r(
+                tr!("Панель запуска", "Launch panel"),
+                "\u{E768}",
+                Action::Picker,
+            ),
             r(
                 tr!("Положение виджета", "Widget placement"),
                 "\u{E740}",
@@ -276,7 +282,7 @@ fn make_rows(c: &Config, page: Page) -> Vec<Row> {
     }
     if matches!(page, Page::Placement | Page::Layout) {
         return std::iter::once(r(tr!("Назад", "Back"), "\u{E72B}", Action::ContextMenu))
-            .chain(page.choices(c.widget_placement, c.profile_layout))
+            .chain(page.choices(c.widget_placement, layout))
             .collect();
     }
     if c.profiles.is_empty() {
@@ -325,6 +331,7 @@ impl Page {
 
     fn for_menu(action: Action) -> Self {
         match action {
+            Action::Picker => Self::Profiles,
             Action::PlacementMenu => Self::Placement,
             Action::LayoutMenu => Self::Layout,
             _ => Self::Context,
@@ -832,7 +839,13 @@ unsafe fn grid_tooltips() {
         }
     });
 }
-pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool, keyboard: bool) {
+pub(super) unsafe fn open(
+    badge: HWND,
+    c: &Config,
+    layout: ProfileLayout,
+    menu: bool,
+    keyboard: bool,
+) {
     // A context request replaces the hover picker, never the other way round.
     // Repeated/separately synthesized context requests must not toggle the menu.
     if FLY.with(|v| {
@@ -845,16 +858,23 @@ pub(super) unsafe fn open(badge: HWND, c: &Config, menu: bool, keyboard: bool) {
     show(
         badge,
         c,
+        layout,
         if menu { Page::Context } else { Page::Profiles },
         keyboard,
     );
 }
 
-pub(super) unsafe fn open_menu_page(badge: HWND, c: &Config, action: Action, keyboard: bool) {
-    show(badge, c, Page::for_menu(action), keyboard);
+pub(super) unsafe fn open_menu_page(
+    badge: HWND,
+    c: &Config,
+    layout: ProfileLayout,
+    action: Action,
+    keyboard: bool,
+) {
+    show(badge, c, layout, Page::for_menu(action), keyboard);
 }
 
-unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
+unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keyboard: bool) {
     close();
     let menu = page.is_menu();
     let mut anchor = RECT::default();
@@ -872,9 +892,9 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
         dpi => dpi as i32,
     };
     let u = |n| px(n, dpi);
-    let rows = make_rows(c, page);
+    let rows = make_rows(c, layout, page);
     let room = (anchor.top - mi.rcWork.top - u(12)).min(mi.rcWork.bottom - mi.rcWork.top);
-    let grid = !menu && !c.profiles.is_empty() && c.profile_layout == ProfileLayout::Grid;
+    let grid = !menu && !c.profiles.is_empty() && layout == ProfileLayout::Grid;
     let work_width = mi.rcWork.right - mi.rcWork.left;
     let width = if grid {
         u(296).min(work_width)
@@ -932,9 +952,15 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
     let x =
         ((anchor.left + anchor.right - width) / 2).clamp(mi.rcWork.left, mi.rcWork.right - width);
     let y = (anchor.top.min(mi.rcWork.bottom) - u(5) - height).max(mi.rcWork.top);
-    let activate = menu || (grid && keyboard);
+    let activate = menu || keyboard;
     let h = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if menu || grid { 0 } else { WS_EX_NOACTIVATE },
+        WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST
+            | if activate || grid {
+                0
+            } else {
+                WS_EX_NOACTIVATE
+            },
         w(SURFACE).as_ptr(),
         w(if menu {
             "AppLauncher"
@@ -1011,7 +1037,7 @@ unsafe fn show(badge: HWND, c: &Config, page: Page, keyboard: bool) {
             previous_foreground: GetForegroundWindow(),
             inactive_ticks: 0,
             placement: c.widget_placement,
-            profile_layout: c.profile_layout,
+            profile_layout: layout,
             columns,
             grid,
             tooltip: null_mut(),
@@ -1614,11 +1640,7 @@ mod tests {
 
     #[test]
     fn layout_menu_marks_the_saved_choice() {
-        let config = Config {
-            profile_layout: ProfileLayout::Grid,
-            ..Config::default()
-        };
-        let rows = make_rows(&config, Page::Layout);
+        let rows = make_rows(&Config::default(), ProfileLayout::Grid, Page::Layout);
         assert!(matches!(
             rows[1].action,
             Action::Layout(ProfileLayout::List)
@@ -1629,6 +1651,16 @@ mod tests {
             Action::Layout(ProfileLayout::Grid)
         ));
         assert!(rows[2].marker.is_some());
+    }
+
+    #[test]
+    fn context_menu_has_a_keyboard_route_to_the_launch_panel() {
+        let rows = make_rows(&Config::default(), ProfileLayout::List, Page::Context);
+        let picker = rows
+            .iter()
+            .find(|row| matches!(row.action, Action::Picker))
+            .unwrap();
+        assert!(Page::for_menu(picker.action) == Page::Profiles);
     }
 
     #[test]
@@ -1651,7 +1683,7 @@ mod tests {
             ],
             ..Config::default()
         };
-        let rows = make_rows(&config, Page::Profiles);
+        let rows = make_rows(&config, ProfileLayout::List, Page::Profiles);
         assert_eq!(rows[0].icon, profile_icons::glyph(ProfileIcon::Code));
         assert_eq!(rows[0].marker, Some(tr!("Основной", "Main")));
         assert!(matches!(rows[0].action, Action::Profile(1)));

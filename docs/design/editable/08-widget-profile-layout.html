@@ -32,7 +32,7 @@
   .menu-pair { display: flex; align-items: start; gap: 5px; flex-wrap: wrap }
   .menu-pair .surface { padding: 5px }
   .menu-pair .row { min-height: 28px; font-size: 13px }
-  .menu-pair .sub { margin-top: 56px }
+  .menu-pair .sub { margin-top: 84px }
   .arrow { margin-left: auto; padding-left: 8px; color: #aab8ca }
   .rule { border-top: 1px solid #2c3b51; margin: 3px 5px }
   .settings { padding: 12px; background: #192335; border: 1px solid #2c3b51; border-radius: 8px }
@@ -79,13 +79,14 @@
       <div class="menu-pair">
         <div class="surface">
           <div class="row"><span class="icon" aria-hidden="true">&#xE8FD;</span>Профили</div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE768;</span>Панель запуска</div>
           <div class="row"><span class="icon" aria-hidden="true">&#xE8AB;</span>Положение виджета <span class="arrow">›</span></div>
           <div class="row highlight"><span class="icon" aria-hidden="true">&#xE80A;</span>Вид панели профилей <span class="arrow">›</span></div>
           <div class="rule"></div>
           <div class="row"><span class="icon" aria-hidden="true">&#xE946;</span>О программе</div>
           <div class="row"><span class="icon" aria-hidden="true">&#xE8AC;</span>Выход</div>
         </div>
-        <div class="surface sub" aria-label="Вид панели профилей">
+        <div class="surface sub" role="group" aria-label="Вид панели профилей">
           <div class="row">Список</div>
           <div class="row highlight"><span class="icon" aria-hidden="true">&#xE73E;</span>Матрица <span class="marker">Выбрано</span></div>
         </div>

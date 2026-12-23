@@ -118,8 +118,6 @@ pub struct Config {
     pub language: Language,
     #[serde(default)]
     pub widget_placement: WidgetPlacement,
-    #[serde(default)]
-    pub profile_layout: ProfileLayout,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -131,7 +129,6 @@ impl Default for Config {
             theme: Theme::System,
             language: Language::Russian,
             widget_placement: WidgetPlacement::default(),
-            profile_layout: ProfileLayout::List,
         }
     }
 }
@@ -266,6 +263,70 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
             )
             .into());
     }
+    write_settings(path, &data, || {
+        // Check the disk snapshot just before replacement. The launcher
+        // serializes its own edits; external writers do not share its lock.
+        let current = load_config_with_language(path, c.language)?;
+        if expected.is_some_and(|expected| *expected != current) {
+            return Err(
+                c.language.text(
+                    "Настройки изменились на диске. Завершите AppLauncher через «Выход» и запустите снова, чтобы перечитать файл.",
+                    "The settings file changed on disk. Choose Exit and restart AppLauncher to reload it.",
+                )
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+}
+
+pub fn load_profile_layout(config_path: &Path) -> Result<ProfileLayout, String> {
+    let file = match fs::File::open(config_path.with_file_name("profile-layout.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProfileLayout::List)
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(65)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > 64 {
+        return Err("profile-layout.json exceeds 64 bytes".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+pub fn save_profile_layout(
+    config_path: &Path,
+    expected: ProfileLayout,
+    layout: ProfileLayout,
+    language: Language,
+) -> Result<(), String> {
+    let data = serde_json::to_vec(&layout).map_err(|error| error.to_string())?;
+    write_settings(
+        &config_path.with_file_name("profile-layout.json"),
+        &data,
+        || {
+            if load_profile_layout(config_path)? != expected {
+                return Err(language
+                    .text(
+                        "Вид панели профилей изменился на диске. Перезапустите AppLauncher.",
+                        "The profile panel layout changed on disk. Restart AppLauncher.",
+                    )
+                    .into());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn write_settings(
+    path: &Path,
+    data: &[u8],
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -284,23 +345,10 @@ fn save_config_checked(path: &Path, c: &Config, expected: Option<&Config>) -> Re
         }
     };
     let r = (|| -> Result<(), String> {
-        f.write_all(&data).map_err(|e| e.to_string())?;
+        f.write_all(data).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
-        // Check the disk snapshot just before replacement. The launcher
-        // serializes its own edits; external writers do not share its lock.
-        let current = load_config_with_language(path, c.language)?;
-        if expected.is_some_and(|expected| *expected != current) {
-            // Cross-process editors can still land between the re-read above
-            // and the replace below: the check is not atomic with the replace.
-            return Err(
-                c.language.text(
-                    "Настройки изменились на диске. Завершите AppLauncher через «Выход» и запустите снова, чтобы перечитать файл.",
-                    "The settings file changed on disk. Choose Exit and restart AppLauncher to reload it.",
-                )
-                    .into(),
-            );
-        }
+        check()?;
         replace(&tmp, path).map_err(|e| e.to_string())
     })();
     if r.is_err() {
