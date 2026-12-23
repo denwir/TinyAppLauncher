@@ -328,21 +328,76 @@ pub fn load_profile_layout(config_path: &Path) -> Result<ProfileLayout, String> 
 }
 
 fn load_layout_file(config_path: &Path) -> Result<Option<ProfileLayout>, String> {
-    let file = match fs::File::open(config_path.with_file_name("profile-layout.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut bytes = Vec::new();
-    file.take(65)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > 64 {
-        return Err("profile-layout.json exceeds 64 bytes".into());
+    match read_layout(&config_path.with_file_name("profile-layout.json")) {
+        Ok(Ok(layout)) => Ok(Some(layout)),
+        Ok(Err(message)) => Err(message),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| error.to_string())
+}
+
+// Keep malformed input distinct from all OS I/O failures, including InvalidData.
+fn read_layout(path: &Path) -> std::io::Result<Result<ProfileLayout, String>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 {
+        return Ok(Err("profile-layout.json exceeds 64 bytes".into()));
+    }
+    Ok(serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+}
+
+/// After explicit confirmation, move only a malformed layout aside. The original
+/// bytes (including an oversized file) are preserved by rename, not copied into
+/// memory. A missing sidecar uses the existing inline layout or List.
+pub fn recover_profile_layout(
+    config_path: &Path,
+    language: Language,
+) -> Result<(ProfileLayout, PathBuf), String> {
+    let (_config, inline) = read_config(config_path, language)?;
+    let sidecar = config_path.with_file_name("profile-layout.json");
+    if !fs::symlink_metadata(&sidecar)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_file()
+    {
+        return Err(language
+            .text(
+                "Файл вида недоступен. Исходные данные не изменены.",
+                "Layout is not a regular file. Nothing was changed.",
+            )
+            .into());
+    }
+    // Reserve a new sibling directory: rename must never clobber an older backup.
+    let folder = loop {
+        let folder = sidecar.with_file_name(format!(
+            "layout-backup-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&folder) {
+            Ok(()) => break folder,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let backup = folder.join("profile-layout.json");
+    // Re-read after the dialog: valid or unreadable data must not be moved.
+    let result = match read_layout(&sidecar) {
+        Ok(Ok(_)) => Err(language
+            .text(
+                "Вид на диске уже исправлен. Перезапустите AppLauncher.",
+                "The layout on disk is already valid. Restart AppLauncher.",
+            )
+            .into()),
+        Ok(Err(_)) => fs::rename(&sidecar, &backup).map_err(|e| e.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(message) = result {
+        let _ = fs::remove_dir(&folder);
+        return Err(message);
+    }
+    Ok((inline.unwrap_or_default(), backup))
 }
 
 pub fn save_profile_layout(

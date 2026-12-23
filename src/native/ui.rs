@@ -201,8 +201,8 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         GENERAL_HINT,
         "STATIC",
         (
-            "Если панель переполнена, откройте AppLauncher из меню «Пуск».",
-            "If the taskbar is full, open AppLauncher from Start.",
+            "Без кнопки откройте настройки: AppLauncher.exe --settings",
+            "Without the button, open settings: AppLauncher.exe --settings",
         ),
         LABEL,
     ),
@@ -435,6 +435,15 @@ impl State {
             self.layout();
         }
     }
+    pub(super) unsafe fn set_placement_status(&mut self, status: PlacementStatus) {
+        if self.placement_status != status {
+            self.placement_status = status;
+            if self.ready && PAGE.get() == Page::General {
+                self.label(DESC, localize(status.label()));
+            }
+        }
+    }
+
     unsafe fn list(&self, id: usize, msg: u32, wp: usize, lp: isize) -> isize {
         SendMessageW(self.ctl(id), msg, wp, lp)
     }
@@ -794,10 +803,7 @@ impl State {
         let (title, desc, section, hint) = match page {
             Page::General => (
                 tr!("Общие настройки", "General settings"),
-                tr!(
-                    "Запуск AppLauncher и внешний вид.",
-                    "Startup and appearance."
-                ),
+                localize(self.placement_status.label()),
                 "WINDOWS".to_string(),
                 "",
             ),
@@ -858,6 +864,14 @@ impl State {
             (SECTION, &section),
             (HINT, hint),
             (
+                NEW_PROFILE,
+                if editable {
+                    tr!("Создать профиль", "Create profile")
+                } else {
+                    tr!("Показать путь к файлу", "Show config path")
+                },
+            ),
+            (
                 FOOT,
                 if page == Page::General {
                     tr!(
@@ -914,10 +928,14 @@ impl State {
             ),
             (
                 PROFILE_LAYOUT_VALUE,
-                PROFILE_LAYOUTS
-                    .iter()
-                    .find(|(layout, _)| *layout == self.draft_layout)
-                    .map_or(tr!("Список", "List"), |(_, label)| localize(*label)),
+                if self.layout_error.is_some() {
+                    tr!("Восстановить вид…", "Recover layout…")
+                } else {
+                    PROFILE_LAYOUTS
+                        .iter()
+                        .find(|(layout, _)| *layout == self.draft_layout)
+                        .map_or(tr!("Список", "List"), |(_, label)| localize(*label))
+                },
             ),
             (
                 EMPTY,
@@ -944,7 +962,6 @@ impl State {
         }
         for id in [
             ADD_PROFILE,
-            NEW_PROFILE,
             ADD_APP,
             STARTUP,
             PLACE_VALUE,
@@ -1024,6 +1041,9 @@ impl State {
             self.open();
             return;
         }
+        if !self.ensure_layout_readable() {
+            return;
+        }
         if let Err(message) = self.persist_profile_layout(layout) {
             error(self.host, &message);
             return;
@@ -1032,14 +1052,49 @@ impl State {
         self.refresh_widget_choice();
     }
 
+    // Called only for a user-initiated layout action; never during startup or an unrelated save.
+    unsafe fn ensure_layout_readable(&mut self) -> bool {
+        let Some(details) = &self.layout_error else {
+            return true;
+        };
+        let path = self.path.with_file_name("profile-layout.json");
+        if !confirm(self.host, &trf!(
+            "Не удалось прочитать вид панели:\n{}\n{details}\n\nПереместить повреждённый файл в резервную папку рядом с ним и восстановить прежний или стандартный вид? Профили не будут изменены.",
+            "Could not read the panel layout:\n{}\n{details}\n\nMove the damaged file to a backup folder beside it and restore the previous or default layout? Profiles will not change.",
+            path.display()
+        )) { return false; }
+        match recover_profile_layout(&self.path, self.config.language) {
+            Ok((layout, backup)) => {
+                self.profile_layout = layout;
+                self.draft_layout = layout;
+                self.layout_error = None;
+                self.set_status(&trf!(
+                    "Исходный вид сохранён: {}",
+                    "Original layout backed up to: {}",
+                    backup.display()
+                ));
+                self.refresh_widget_choice();
+                true
+            }
+            Err(message) => {
+                error(self.host, &message);
+                false
+            }
+        }
+    }
+
     unsafe fn persist_profile_layout(&mut self, layout: ProfileLayout) -> Result<(), String> {
         if self.profile_layout != layout {
-            save_profile_layout(
+            if let Err(message) = save_profile_layout(
                 &self.path,
                 self.profile_layout,
                 layout,
                 self.config.language,
-            )?;
+            ) {
+                self.layout_error = load_profile_layout(&self.path).err();
+                self.refresh_widget_choice();
+                return Err(message);
+            }
             self.profile_layout = layout;
             surface::close();
         }
@@ -1074,6 +1129,15 @@ impl State {
         }
         if let Err(e) = self.draft.validate() {
             error(self.host, &e);
+            return;
+        }
+        if self.config == self.draft && self.profile_layout != self.draft_layout {
+            // A layout-only edit must not rewrite/migrate config.json or reconcile autostart.
+            if let Err(message) = self.persist_profile_layout(self.draft_layout) {
+                error(self.host, &message);
+            } else {
+                self.set_status(tr!("Вид панели сохранён.", "Profile panel layout saved."));
+            }
             return;
         }
         use launch::{StartupChange, StartupError};
@@ -1183,11 +1247,24 @@ impl State {
     }
     pub(super) unsafe fn command(&mut self, id: usize, event: usize) {
         if self.load_error.is_some()
-            && !matches!(id, PROFILES | GENERAL | BACK_TO_LIST | 33 | 34 | APPS)
+            && !matches!(
+                id,
+                PROFILES | GENERAL | BACK_TO_LIST | NEW_PROFILE | 33 | 34 | APPS
+            )
         {
             return;
         }
         match id {
+            NEW_PROFILE if self.load_error.is_some() => {
+                error(
+                    self.host,
+                    &trf!(
+                        "Файл не изменён. Исправьте его и перезапустите AppLauncher:\n{}",
+                        "The file was kept. Fix it and restart AppLauncher:\n{}",
+                        self.path.display()
+                    ),
+                );
+            }
             GENERAL if event == 0 => {
                 RENAMING.set(false);
                 PAGE.set(Page::General);
@@ -1401,6 +1478,11 @@ impl State {
                 }
             }
             PROFILE_LAYOUT_VALUE => {
+                // Recovery is a separate, explicitly confirmed action. The next click chooses a layout.
+                if self.layout_error.is_some() {
+                    self.ensure_layout_readable();
+                    return;
+                }
                 let items =
                     std::array::from_fn::<_, { PROFILE_LAYOUTS.len() }, _>(|i| menu::Item {
                         checked: self.draft_layout == PROFILE_LAYOUTS[i].0,
