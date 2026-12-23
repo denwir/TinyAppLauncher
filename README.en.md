@@ -32,12 +32,14 @@ The portable build runs without installation or a Start menu shortcut. Running `
 ## Features
 
 - **Profiles.** Give profiles custom names and choose from 24 icons. AppLauncher submits launch requests in order without waiting for windows to appear. If an app fails to start, the queue continues.
-- **Taskbar widget.** Choose from four positions on the primary bottom taskbar. If AppLauncher cannot confirm a free spot, the widget stays hidden and the editor remains available through `AppLauncher.exe --settings`.
+- **Taskbar widget.** Hover to pick a profile from a list or an icon grid. Choose from four positions on the primary bottom taskbar. If AppLauncher cannot confirm a free spot, the widget stays hidden and the editor remains available through `AppLauncher.exe --settings`.
 - **Appearance.** Windows default, light, and dark themes. Switch between Russian and English in **General settings → Interface language**, then select **Save**.
 - **Start at sign-in.** Off by default. When enabled, it starts AppLauncher at sign-in. Profiles run when you select them.
 - **Editor window.** Remembers its position, size, and maximized state. If the previous monitor is disconnected, the editor opens on an available monitor.
 
-**Diagnosis and recovery (source build).** General settings shows the last taskbar placement result. If the button is hidden, run `AppLauncher.exe --settings`. If the layout picker says “Recover layout…”, you can confirm moving the damaged `profile-layout.json` to a separate backup folder. Your profiles in `config.json` are unchanged. Then choose List or Grid again.
+**Diagnosis and recovery (0.3.0 and later).** General settings shows the last taskbar placement result. If the button is hidden, run `AppLauncher.exe --settings`. If the layout picker says “Recover layout…”, you can confirm moving the damaged `profile-layout.json` to a separate backup folder. Your profiles in `config.json` are unchanged. Then choose List or Grid again.
+
+[0.3.0 changes and verification results (Russian)](docs/releases/v0.3.0.md)
 
 ## Build from source
 
