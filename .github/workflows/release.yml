@@ -1,0 +1,123 @@
+name: Portable release
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/package_release.py'
+      - 'scripts/test_package_release.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event_name == 'pull_request' || github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      tag: ${{ steps.pack.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require this tagged commit to have passed both main push workflows
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          for workflow in windows-ci.yml security.yml; do
+            result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" \
+              --event push --branch main --commit "$GITHUB_SHA" --limit 1 \
+              --json conclusion --jq '.[0].conclusion')
+            test "$result" = success || { echo "$workflow: required successful main run missing"; exit 1; }
+          done
+      - name: Build, test packaging and verify ZIP
+        id: pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rust-docs
+          $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Get-Command rc.exe -ErrorAction Stop | Out-Null
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$PWD=/source", "--remap-path-prefix=$cargoHome=/cargo") -join [char]31
+          cargo build --locked --release
+          python -B -m unittest discover -s scripts -p test_package_release.py
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:GITHUB_REF_NAME } else {
+            'v' + (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          }
+          python -B scripts/package_release.py pack --exe target/release/AppLauncher.exe --tag $tag --out dist
+          $hash = (Get-FileHash "dist/AppLauncher-$tag-windows-x64.zip").Hash.ToLowerInvariant()
+          "digest=$hash" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: release-payload
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    concurrency: release-draft-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload
+          path: dist
+      - name: Verify transferred bytes and create a new draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.package.outputs.tag }}
+          DIGEST: ${{ needs.package.outputs.digest }}
+        run: |
+          set -euo pipefail
+          zip="AppLauncher-$TAG-windows-x64.zip"
+          check() {
+            python3 scripts/package_release.py verify "$1/$zip" --sha256 "$DIGEST" --tag "$TAG" --commit "$GITHUB_SHA"
+            printf '%s  %s\n' "$DIGEST" "$zip" | cmp - "$1/$zip.sha256"
+          }
+          check dist
+          # Refuse to modify any existing draft or public release for this tag.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fqx "$TAG" <<< "$existing"; then echo 'Release already exists'; exit 1; fi
+          refsha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          test "$refsha" = "$GITHUB_SHA"
+          gh release create "$TAG" "dist/$zip" "dist/$zip.sha256" --verify-tag --draft \
+            --title "TinyAppLauncher $TAG" --notes "Windows x64 portable build from $GITHUB_SHA. SHA-256: $DIGEST"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" --dir downloaded --pattern "$zip" --pattern "$zip.sha256"
+          check downloaded
