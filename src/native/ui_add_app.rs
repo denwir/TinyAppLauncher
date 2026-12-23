@@ -250,7 +250,7 @@ unsafe fn pick(owner: HWND) -> Option<AppEntry> {
     }
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..end]));
-    if !valid_app_path(&path) {
+    if !launch::local_app(&path) {
         error(
             owner,
             tr!(
@@ -368,7 +368,7 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let name = text(GetDlgItem(h, APP_NAME as i32));
                     let name = name.trim();
                     let path = PathBuf::from(text(GetDlgItem(h, PATH as i32)).trim());
-                    let invalid = if !valid_app_path(&path) {
+                    let invalid = if !launch::local_app(&path) {
                         Some((
                             PATH,
                             tr!(
