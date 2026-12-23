@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TinyAppLauncher — вид панели профилей</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #101725; color: #eaf1fa; font: 14px "Segoe UI", sans-serif }
+  main { max-width: 1010px; padding: 32px 24px; margin: auto }
+  h1 { font-size: 30px; margin: 0 0 22px }
+  h2 { font-size: 17px; margin: 0 0 12px }
+  .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 20px }
+  section { min-width: 0; padding: 17px; background: #141c2b; border: 1px solid #2c3b51; border-radius: 12px }
+  .scene { display: grid; justify-items: center; align-content: end; gap: 5px; min-height: 211px; background: linear-gradient(145deg,#17263b,#101620); border-radius: 8px; padding-top: 12px }
+  .surface { background: #192335; border: 1px solid #4d627b; border-radius: 8px; padding: 8px; box-shadow: 0 8px 18px #090f1855 }
+  .flyout { width: min(296px, 100%) }
+  .title { color: #aab8ca; font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 3px 8px 8px }
+  .row { display: flex; align-items: center; gap: 7px; min-height: 35px; padding: 0 8px; border-radius: 8px }
+  .highlight { background: #24394b }
+  .marker { color: #a6c6e7; font-size: 11px; margin-left: auto }
+  .icon { color: #83ead4; font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets" }
+  .tiles { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px }
+  .tile { display: grid; justify-items: center; align-content: center; min-height: 76px; gap: 6px; position: relative; border-radius: 8px; background: #1d293b; padding: 6px 3px }
+  .tile.highlight { background: #24394b }
+  .tile .icon { font-size: 26px }
+  .tile .name { font-size: 12px; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .star { position: absolute; top: 4px; right: 6px; color: #83ead4; font-size: 12px }
+  .taskbar { width: 100%; display: flex; justify-content: center; background: #1b2533; border-top: 1px solid #334056; padding: 4px }
+  .badge { display: grid; place-items: center; width: 39px; height: 39px; border-radius: 8px; background: #23404a; border: 1px solid #4e908c }
+  .badge img { width: 25px; height: 25px }
+  .menu-pair { display: flex; align-items: start; gap: 5px; flex-wrap: wrap }
+  .menu-pair .surface { padding: 5px }
+  .menu-pair .row { min-height: 28px; font-size: 13px }
+  .menu-pair .sub { margin-top: 84px }
+  .arrow { margin-left: auto; padding-left: 8px; color: #aab8ca }
+  .rule { border-top: 1px solid #2c3b51; margin: 3px 5px }
+  .settings { padding: 12px; background: #192335; border: 1px solid #2c3b51; border-radius: 8px }
+  .setting { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; margin-bottom: 5px; background: #1d293b; border-radius: 8px }
+  select, .save, .value { font: inherit; background: #192335; color: inherit; border: 1px solid #4d627b; border-radius: 8px; padding: 5px 8px }
+  select:focus-visible { outline: 2px solid #83ead4; outline-offset: 2px }
+  .footer { display: flex; justify-content: end; gap: 8px; margin-top: 12px }
+  .save { background: #83ead4; color: #141c2b; border-color: #83ead4 }
+  @media (max-width: 440px) { .menu-pair .sub { margin: 0 } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Вид панели профилей</h1>
+  <div class="board">
+    <section>
+      <h2>Список</h2>
+      <div class="scene">
+        <div class="surface flyout">
+          <div class="title">Профили запуска</div>
+          <div class="row highlight"><span class="icon" aria-hidden="true">&#xE7FC;</span>СимРейсинг <span class="marker">Основной</span></div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE943;</span>Разработка</div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE821;</span>Работа</div>
+        </div>
+        <div class="taskbar"><span class="badge"><img src="../../../assets/AppLauncher.svg" alt="Виджет AppLauncher"></span></div>
+      </div>
+    </section>
+    <section>
+      <h2>Матрица</h2>
+      <div class="scene">
+        <div class="surface flyout">
+          <div class="title">Профили запуска</div>
+          <div class="tiles">
+            <div class="tile highlight"><span class="star" role="img" aria-label="Основной профиль" title="Основной профиль">★</span><span class="icon" aria-hidden="true">&#xE7FC;</span><span class="name">СимРейсинг</span></div>
+            <div class="tile"><span class="icon" aria-hidden="true">&#xE943;</span><span class="name">Разработка</span></div>
+            <div class="tile"><span class="icon" aria-hidden="true">&#xE821;</span><span class="name">Работа</span></div>
+          </div>
+        </div>
+        <div class="taskbar"><span class="badge"><img src="../../../assets/AppLauncher.svg" alt="Виджет AppLauncher"></span></div>
+      </div>
+    </section>
+    <section>
+      <h2>Контекстное меню виджета</h2>
+      <div class="menu-pair">
+        <div class="surface">
+          <div class="row"><span class="icon" aria-hidden="true">&#xE8FD;</span>Профили</div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE768;</span>Панель запуска</div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE8AB;</span>Положение виджета <span class="arrow">›</span></div>
+          <div class="row highlight"><span class="icon" aria-hidden="true">&#xE80A;</span>Вид панели профилей <span class="arrow">›</span></div>
+          <div class="rule"></div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE946;</span>О программе</div>
+          <div class="row"><span class="icon" aria-hidden="true">&#xE8AC;</span>Выход</div>
+        </div>
+        <div class="surface sub" role="group" aria-label="Вид панели профилей">
+          <div class="row">Список</div>
+          <div class="row highlight"><span class="icon" aria-hidden="true">&#xE73E;</span>Матрица <span class="marker">Выбрано</span></div>
+        </div>
+      </div>
+    </section>
+    <section>
+      <h2>Общие настройки</h2>
+      <div class="settings">
+        <div class="title">Внешний вид</div>
+        <div class="setting"><span>Тема</span><span class="value">Как в Windows ⌄</span></div>
+        <div class="setting"><label for="profile-layout">Вид панели профилей</label><select id="profile-layout"><option>Список</option><option selected>Матрица</option></select></div>
+        <div class="footer"><span class="value">Отмена</span><span class="save">Сохранить</span></div>
+      </div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

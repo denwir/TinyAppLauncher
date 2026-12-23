@@ -14,6 +14,8 @@ pub(super) use motion::{attach_button_hover, button_hovered, clear_sidebar};
 pub(super) mod menu;
 #[path = "ui_paint.rs"]
 mod paint;
+#[path = "ui_reorder.rs"]
+pub(super) mod reorder;
 pub(super) use paint::draw_item;
 pub(super) const SAVE: usize = 31;
 pub(super) const RUN: usize = 32;
@@ -57,6 +59,13 @@ const APPEARANCE: usize = 58;
 const PLACE_VALUE: usize = 59;
 const LANGUAGE_LABEL: usize = 72;
 const LANGUAGE_VALUE: usize = 73;
+const PROFILE_LAYOUT_LABEL: usize = 74;
+const PROFILE_LAYOUT_VALUE: usize = 75;
+pub(super) const PROFILE_LAYOUT_TITLE: Text = ("Вид панели профилей", "Profile panel layout");
+pub(super) const PROFILE_LAYOUTS: [(ProfileLayout, Text); 2] = [
+    (ProfileLayout::List, ("Список", "List")),
+    (ProfileLayout::Grid, ("Матрица", "Grid")),
+];
 const LANGUAGES: [(Language, &str); 2] = [
     (Language::Russian, "Русский"),
     (Language::English, "English"),
@@ -199,6 +208,8 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     ),
     (THEME_LABEL, "STATIC", ("Тема", "Theme"), LABEL),
     (THEME, "BUTTON", ("Как в Windows", "Windows default"), BTN),
+    (PROFILE_LAYOUT_LABEL, "STATIC", PROFILE_LAYOUT_TITLE, LABEL),
+    (PROFILE_LAYOUT_VALUE, "BUTTON", ("Список", "List"), BTN),
     (
         LANGUAGE_LABEL,
         "STATIC",
@@ -331,7 +342,6 @@ unsafe fn text(h: HWND) -> String {
 // Subclass only the ordered list, never Explorer. The native LISTBOX keeps
 // selection, accessibility and scroll handling. Drag capture exists only
 // between a press on a row grip and the following release/cancellation.
-thread_local! {static DRAG_FROM: Cell<Option<usize>>=const{Cell::new(None)};}
 unsafe extern "system" fn app_list_proc(
     h: HWND,
     msg: u32,
@@ -341,55 +351,10 @@ unsafe extern "system" fn app_list_proc(
     _: usize,
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    let under = || {
-        let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
-        if (hit as usize >> 16) & 0xffff != 0 {
-            None
-        } else {
-            Some(hit as usize & 0xffff)
-        }
-    };
+    if reorder::handle(h, msg, wp, lp) {
+        return isize::from(msg == WM_SETCURSOR);
+    }
     match msg {
-        WM_LBUTTONDOWN
-            if ((lp as i16 as i32) * 96 / GetDpiForWindow(h).max(96) as i32) >= 34
-                && ((lp as i16 as i32) * 96 / GetDpiForWindow(h).max(96) as i32) < 62 =>
-        {
-            if let Some(i) =
-                under().filter(|i| *i < (SendMessageW(h, LB_GETCOUNT, 0, 0).max(0) as usize))
-            {
-                SetFocus(h);
-                SendMessageW(h, LB_SETCURSEL, i, 0);
-                with(|s| s.update_row_actions());
-                SetCapture(h);
-                DRAG_FROM.set(Some(i));
-                return 0;
-            }
-        }
-        WM_LBUTTONUP if DRAG_FROM.get().is_some() => {
-            let from = DRAG_FROM.take();
-            let to = under();
-            if GetCapture() == h {
-                ReleaseCapture();
-            }
-            if let (Some(a), Some(b)) = (from, to) {
-                with(|s| {
-                    if PAGE.get() != Page::Profiles || s.load_error.is_some() {
-                        return;
-                    }
-                    if let Some(p) = s.draft.profiles.get_mut(s.sel) {
-                        if a != b && a < p.apps.len() && b < p.apps.len() {
-                            let app = p.apps.remove(a);
-                            p.apps.insert(b, app);
-                            s.refresh_apps(Some(b));
-                        }
-                    }
-                });
-            }
-            return 0;
-        }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            DRAG_FROM.set(None);
-        }
         WM_KEYDOWN if wp == VK_DELETE as usize => {
             SendMessageW(GetParent(h), WM_COMMAND, ROW_MINUS, 2);
             return 0;
@@ -398,7 +363,11 @@ unsafe extern "system" fn app_list_proc(
             SendMessageW(
                 GetParent(h),
                 WM_COMMAND,
-                if wp == VK_UP as usize { 23 } else { 24 },
+                if wp == VK_UP as usize {
+                    ROW_UP
+                } else {
+                    ROW_DOWN
+                },
                 0,
             );
             return 0;
@@ -433,8 +402,8 @@ unsafe extern "system" fn app_list_proc(
             return 0;
         }
         WM_NCDESTROY => {
-            DRAG_FROM.set(None);
             RemoveWindowSubclass(h, Some(app_list_proc), sub_id);
+            BufferedPaintUnInit();
         }
         _ => {}
     }
@@ -491,7 +460,15 @@ impl State {
             }
         }
         self.list(NAME, EM_SETLIMITTEXT, MAX_LABEL_CHARS * 2, 0);
-        windows_sys::Win32::UI::Shell::SetWindowSubclass(self.ctl(APPS), Some(app_list_proc), 1, 0);
+        if windows_sys::Win32::UI::Shell::SetWindowSubclass(
+            self.ctl(APPS),
+            Some(app_list_proc),
+            1,
+            0,
+        ) != 0
+        {
+            BufferedPaintInit();
+        }
         icons::attach(self.host);
         motion::attach(self.ctl(STARTUP));
         motion::attach_sidebar(self.ctl(PROFILES), self.ctl(GENERAL));
@@ -660,16 +637,18 @@ impl State {
         } else {
             pos(TITLE, x, 20, area, 46);
             pos(DESC, x, 69, area, 24);
-            pos(SECTION, x, 106, area, 24);
-            pos(AUTOSTART_LABEL, x, 136, area - 98, 62);
-            pos(STARTUP, width - 125, 136, 98, 62);
-            pos(PLACE, x, 198, area - 172, 62);
-            pos(PLACE_VALUE, width - 199, 198, 172, 62);
-            pos(APPEARANCE, x, 268, area, 26);
-            pos(THEME_LABEL, x, 300, area - 152, 56);
-            pos(THEME, width - 179, 300, 152, 56);
-            pos(LANGUAGE_LABEL, x, 356, area - 152, 50);
-            pos(LANGUAGE_VALUE, width - 179, 356, 152, 50);
+            pos(SECTION, x, 99, area, 24);
+            pos(AUTOSTART_LABEL, x, 124, area - 98, 56);
+            pos(STARTUP, width - 125, 124, 98, 56);
+            pos(PLACE, x, 180, area - 172, 56);
+            pos(PLACE_VALUE, width - 199, 180, 172, 56);
+            pos(APPEARANCE, x, 241, area, 26);
+            pos(THEME_LABEL, x, 270, area - 152, 56);
+            pos(THEME, width - 179, 270, 152, 56);
+            pos(PROFILE_LAYOUT_LABEL, x, 326, area - 152, 40);
+            pos(PROFILE_LAYOUT_VALUE, width - 179, 326, 152, 40);
+            pos(LANGUAGE_LABEL, x, 366, area - 152, 40);
+            pos(LANGUAGE_VALUE, width - 179, 366, 152, 40);
             if foot >= 436 {
                 pos(GENERAL_HINT, x, 412, area, 24);
             }
@@ -705,6 +684,7 @@ impl State {
         let mut client = RECT::default();
         let i = self.list(APPS, LB_GETCURSEL, 0, 0);
         let have_row = PAGE.get() == Page::Profiles
+            && !reorder::active()
             && i >= 0
             && self.list(
                 APPS,
@@ -933,6 +913,13 @@ impl State {
                     .map_or(tr!("Справа", "Right"), |(_, label)| localize(*label)),
             ),
             (
+                PROFILE_LAYOUT_VALUE,
+                PROFILE_LAYOUTS
+                    .iter()
+                    .find(|(layout, _)| *layout == self.draft_layout)
+                    .map_or(tr!("Список", "List"), |(_, label)| localize(*label)),
+            ),
+            (
                 EMPTY,
                 if editable {
                     tr!("Профилей пока нет", "No profiles yet")
@@ -961,6 +948,7 @@ impl State {
             ADD_APP,
             STARTUP,
             PLACE_VALUE,
+            PROFILE_LAYOUT_VALUE,
             THEME,
             LANGUAGE_VALUE,
             SAVE,
@@ -997,6 +985,7 @@ impl State {
     }
     pub(super) unsafe fn reset_draft(&mut self) {
         self.draft = self.config.clone();
+        self.draft_layout = self.profile_layout;
         self.sel = self
             .draft
             .primary
@@ -1008,7 +997,7 @@ impl State {
         self.refresh();
     }
     pub(super) unsafe fn may_close(&self) -> bool {
-        self.config == self.draft
+        (self.config == self.draft && self.profile_layout == self.draft_layout)
             || confirm(
                 self.host,
                 tr!(
@@ -1018,21 +1007,61 @@ impl State {
             )
     }
     pub(super) unsafe fn set_widget_placement(&mut self, placement: WidgetPlacement) {
+        let mut saved = self.config.clone();
+        saved.widget_placement = placement;
+        let changed = saved != self.config;
+        if self.save_widget_choice(saved) {
+            self.draft.widget_placement = placement;
+            if changed {
+                request_recheck();
+            }
+            self.refresh_widget_choice();
+        }
+    }
+
+    pub(super) unsafe fn set_profile_layout(&mut self, layout: ProfileLayout) {
         if self.load_error.is_some() {
             self.open();
             return;
         }
-        if self.config.widget_placement != placement {
-            let mut saved = self.config.clone();
-            saved.widget_placement = placement;
+        if let Err(message) = self.persist_profile_layout(layout) {
+            error(self.host, &message);
+            return;
+        }
+        self.draft_layout = layout;
+        self.refresh_widget_choice();
+    }
+
+    unsafe fn persist_profile_layout(&mut self, layout: ProfileLayout) -> Result<(), String> {
+        if self.profile_layout != layout {
+            save_profile_layout(
+                &self.path,
+                self.profile_layout,
+                layout,
+                self.config.language,
+            )?;
+            self.profile_layout = layout;
+            surface::close();
+        }
+        Ok(())
+    }
+
+    unsafe fn save_widget_choice(&mut self, saved: Config) -> bool {
+        if self.load_error.is_some() {
+            self.open();
+            return false;
+        }
+        if self.config != saved {
             if let Err(message) = save_config_if_current(&self.path, &self.config, &saved) {
                 error(self.host, &message);
-                return;
+                return false;
             }
             self.config = saved;
-            request_recheck();
         }
-        self.draft.widget_placement = placement;
+        true
+    }
+
+    unsafe fn refresh_widget_choice(&mut self) {
         if self.ready {
             self.update_page();
             self.layout();
@@ -1098,16 +1127,25 @@ impl State {
         if placement_changed {
             request_recheck();
         }
+        let layout_error = self.persist_profile_layout(self.draft_layout).err();
         self.refresh();
-        match launch::startup(enabled, change) {
-            Ok(()) => self.set_status(tr!("Настройки сохранены.", "Settings saved.")),
-            Err(message) => {
-                self.set_status(tr!(
-                    "Настройки сохранены. Автозапуск не обновлён.",
-                    "Settings saved. Could not update startup."
-                ));
-                error(self.host, &message.to_string());
-            }
+        let startup_error = launch::startup(enabled, change).err();
+        if let Some(message) = &startup_error {
+            error(self.host, &message.to_string());
+        }
+        if let Some(message) = layout_error {
+            self.set_status(tr!(
+                "Вид панели не сохранён.",
+                "Profile panel layout was not saved."
+            ));
+            error(self.host, &message);
+        } else if startup_error.is_some() {
+            self.set_status(tr!(
+                "Настройки сохранены. Автозапуск не обновлён.",
+                "Settings saved. Could not update startup."
+            ));
+        } else {
+            self.set_status(tr!("Настройки сохранены.", "Settings saved."));
         }
     }
     unsafe fn actions_menu(&self, which: usize, items: &[(usize, &str, bool)]) -> usize {
@@ -1357,6 +1395,23 @@ impl State {
                     selected.checked_sub(64).and_then(|i| PLACEMENTS.get(i))
                 {
                     self.draft.widget_placement = *position;
+                    self.set_status("");
+                    self.update_page();
+                    self.layout();
+                }
+            }
+            PROFILE_LAYOUT_VALUE => {
+                let items =
+                    std::array::from_fn::<_, { PROFILE_LAYOUTS.len() }, _>(|i| menu::Item {
+                        checked: self.draft_layout == PROFILE_LAYOUTS[i].0,
+                        ..menu::Item::new(64 + i, localize(PROFILE_LAYOUTS[i].1))
+                    });
+                let selected = menu::track(self.host, self.ctl(PROFILE_LAYOUT_VALUE), &items);
+                if let Some((layout, _)) = selected
+                    .checked_sub(64)
+                    .and_then(|i| PROFILE_LAYOUTS.get(i))
+                {
+                    self.draft_layout = *layout;
                     self.set_status("");
                     self.update_page();
                     self.layout();
