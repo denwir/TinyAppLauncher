@@ -1,7 +1,7 @@
 use applauncher::{
-    load_config, load_profile_layout, run_profile_with, save_config, save_config_if_current,
-    save_profile_layout, valid_app_path, AppEntry, Config, Language, Profile, ProfileIcon,
-    ProfileLayout, RunGate, Theme, WidgetPlacement,
+    load_config, load_profile_layout, recover_profile_layout, run_profile_with, save_config,
+    save_config_if_current, save_profile_layout, valid_app_path, AppEntry, Config, Language,
+    Profile, ProfileIcon, ProfileLayout, RunGate, Theme, WidgetPlacement,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -261,6 +261,96 @@ fn profile_layout_round_trips_without_changing_the_v1_config() {
     )
     .is_err());
     assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::List);
+}
+
+#[test]
+fn damaged_sidecar_is_preserved_until_explicit_recovery() {
+    let dir = Scratch::new();
+    let path = dir.0.join("config.json");
+    let sidecar = path.with_file_name("profile-layout.json");
+    let original = serde_json::to_vec_pretty(&configured()).unwrap();
+    fs::write(&path, &original).unwrap();
+    let mut backups = Vec::new();
+    for damaged in [Vec::new(), br#""gri"#.to_vec(), vec![b'x'; 65_537]] {
+        fs::write(&sidecar, &damaged).unwrap();
+        assert_eq!(load_config(&path).unwrap(), configured());
+        assert!(load_profile_layout(&path).is_err());
+        assert!(save_profile_layout(
+            &path,
+            ProfileLayout::List,
+            ProfileLayout::Grid,
+            Language::English
+        )
+        .is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), damaged);
+        let (restored, backup) = recover_profile_layout(&path, Language::English).unwrap();
+        assert_eq!(restored, ProfileLayout::List);
+        assert!(!sidecar.exists());
+        save_profile_layout(&path, restored, ProfileLayout::Grid, Language::English).unwrap();
+        assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::Grid);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        backups.push((backup, damaged));
+    }
+    for (backup, original) in backups {
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
+}
+
+#[test]
+fn sidecar_recovery_refuses_valid_missing_unreadable_or_bad_primary() {
+    let dir = Scratch::new();
+    let path = dir.0.join("config.json");
+    let sidecar = path.with_file_name("profile-layout.json");
+    let recover = || recover_profile_layout(&path, Language::English);
+    assert!(recover().is_err());
+    fs::write(&sidecar, br#""grid""#).unwrap(); // Repaired externally before confirmation.
+    assert!(recover().is_err());
+    assert_eq!(fs::read(&sidecar).unwrap(), br#""grid""#);
+    fs::remove_file(&sidecar).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    assert!(recover().is_err());
+    assert!(sidecar.is_dir());
+    fs::remove_dir(&sidecar).unwrap();
+    fs::write(&sidecar, b"broken layout").unwrap();
+    fs::write(&path, b"broken primary").unwrap();
+    assert!(recover().is_err());
+    assert_eq!(fs::read(sidecar).unwrap(), b"broken layout");
+    assert_eq!(fs::read(path).unwrap(), b"broken primary");
+}
+
+#[test]
+fn recovery_preserves_legacy_inline_layout_without_migrating_config() {
+    let dir = Scratch::new();
+    let path = dir.0.join("config.json");
+    let mut json = serde_json::to_value(configured()).unwrap();
+    json["profile_layout"] = "grid".into();
+    let original = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(&path, &original).unwrap();
+    fs::write(path.with_file_name("profile-layout.json"), b"broken").unwrap();
+    let (layout, backup) = recover_profile_layout(&path, Language::English).unwrap();
+    assert_eq!(layout, ProfileLayout::Grid);
+    assert_eq!(load_profile_layout(&path).unwrap(), layout);
+    assert_eq!(fs::read(backup).unwrap(), b"broken");
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_sidecar_is_not_moved_or_recovered() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Scratch::new();
+    let path = dir.0.join("config.json");
+    let sidecar = path.with_file_name("profile-layout.json");
+    fs::write(&sidecar, b"broken layout").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&sidecar)
+        .unwrap();
+    assert!(recover_profile_layout(&path, Language::English).is_err());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    drop(lock);
+    assert_eq!(fs::read(sidecar).unwrap(), b"broken layout");
 }
 
 #[test]

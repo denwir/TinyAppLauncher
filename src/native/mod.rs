@@ -47,8 +47,10 @@ mod surface;
 mod typography;
 mod ui;
 use crate::placement::Slot;
+mod placement_status;
 mod probe_process;
 use applauncher::*;
+use placement_status::PlacementStatus;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -186,6 +188,8 @@ struct State {
     draft: Config,
     profile_layout: ProfileLayout,
     draft_layout: ProfileLayout,
+    layout_error: Option<String>,
+    placement_status: PlacementStatus,
     sel: usize,
     load_error: Option<String>,
     font: HFONT,
@@ -459,7 +463,10 @@ pub fn run() {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
         };
-        let profile_layout = load_profile_layout(&path).unwrap_or_default();
+        let (profile_layout, layout_error) = match load_profile_layout(&path) {
+            Ok(layout) => (layout, None),
+            Err(error) => (ProfileLayout::List, Some(error)),
+        };
         set_language(config.language);
         let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         clean_stale_config_temp(path.parent().unwrap_or(Path::new(".")));
@@ -556,6 +563,8 @@ pub fn run() {
             draft: config.clone(),
             profile_layout,
             draft_layout: profile_layout,
+            layout_error,
+            placement_status: PlacementStatus::Unchecked,
             config,
             sel,
             load_error,
@@ -902,10 +911,7 @@ impl State {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         if self.shell_hook.is_null() || self.fg_hook.is_null() || SHELL_MSG.get() == 0 {
-            self.set_status(tr!(
-                "Кнопка скрыта: Windows не предоставила уведомления панели задач.",
-                "Button hidden: Windows taskbar notifications are unavailable."
-            ));
+            self.set_placement_status(PlacementStatus::Notifications);
         }
     }
     unsafe fn open(&mut self) {
@@ -958,6 +964,7 @@ impl State {
             return;
         }
         if SetTimer(self.host, PROOF_TIMER, 100, None) == 0 {
+            self.set_placement_status(PlacementStatus::Failed);
             return;
         }
         self.probing = true;
@@ -976,6 +983,7 @@ impl State {
             }) {
             Ok(worker) => self.proof_worker = Some(worker),
             Err(_) => {
+                self.set_placement_status(PlacementStatus::Failed);
                 self.probing = false;
                 KillTimer(self.host, PROOF_TIMER);
             }
@@ -989,59 +997,63 @@ impl State {
         KillTimer(self.host, PROOF_TIMER);
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
-            if let Ok(((x, y, w, h), dpi)) = slot {
-                let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
-                if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
-                    // This stays a top-level window. Ownership keeps it above
-                    // Explorer while Explorer activates its taskbar.
-                    SetWindowLongPtrW(self.button, GWLP_HWNDPARENT, shell as isize);
-                }
-                if badge::pixels(self.button, (x, y, w, h), dpi, false)
-                    && SetWindowPos(
-                        self.button,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    ) != 0
-                {
-                    let placement = (generation, (x, y, w, h));
-                    self.visible = Some(placement);
-                    surface::finish_recheck(self.visible);
-                    if let Some(click) = self
-                        .pending
-                        .take()
-                        .and_then(|click| click.confirm(placement))
-                    {
-                        if let Some(profile) = click.profile {
-                            self.dispatch(profile);
-                        } else {
-                            self.open();
-                        }
-                    } else if badge_under_cursor(self.button) {
-                        // A recheck can restore the badge under a stationary
-                        // pointer after Windows canceled the old mouse tracking.
-                        PostMessageW(self.button, WM_MOUSEMOVE, 0, 0);
+            match slot {
+                Ok(((x, y, w, h), dpi)) => {
+                    let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
+                    if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
+                        // This stays a top-level window. Ownership keeps it above
+                        // Explorer while Explorer activates its taskbar.
+                        SetWindowLongPtrW(self.button, GWLP_HWNDPARENT, shell as isize);
                     }
-                } else {
+                    if badge::pixels(self.button, (x, y, w, h), dpi, false)
+                        && SetWindowPos(
+                            self.button,
+                            HWND_TOPMOST,
+                            x,
+                            y,
+                            w,
+                            h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        ) != 0
+                    {
+                        let placement = (generation, (x, y, w, h));
+                        self.set_placement_status(PlacementStatus::Ready);
+                        self.visible = Some(placement);
+                        surface::finish_recheck(self.visible);
+                        if let Some(click) = self
+                            .pending
+                            .take()
+                            .and_then(|click| click.confirm(placement))
+                        {
+                            if let Some(profile) = click.profile {
+                                self.dispatch(profile);
+                            } else {
+                                self.open();
+                            }
+                        } else if badge_under_cursor(self.button) {
+                            // A recheck can restore the badge under a stationary
+                            // pointer after Windows canceled the old mouse tracking.
+                            PostMessageW(self.button, WM_MOUSEMOVE, 0, 0);
+                        }
+                    } else {
+                        self.set_placement_status(PlacementStatus::Failed);
+                        self.pending = None;
+                        surface::finish_recheck(None);
+                    }
+                }
+                Err(reason) => {
+                    self.set_placement_status(PlacementStatus::hidden(&reason));
                     self.pending = None;
                     surface::finish_recheck(None);
-                }
-            } else {
-                self.pending = None;
-                surface::finish_recheck(None);
-                // Focus may briefly be unset when the popup releases it.
-                // Retry a bounded number of times without exposing an unproven slot.
-                if matches!(
-                    slot.as_ref().map_err(String::as_str),
-                    Err(crate::placement::FOREGROUND_TRANSITION)
-                ) && self.foreground_retries > 0
-                    && !self.needs_probe
-                {
-                    self.foreground_retries -= 1;
-                    SetTimer(self.host, PLACEMENT_TIMER, 125, None);
+                    // Focus may briefly be unset when the popup releases it.
+                    // Retry a bounded number of times without exposing an unproven slot.
+                    if reason == crate::placement::FOREGROUND_TRANSITION
+                        && self.foreground_retries > 0
+                        && !self.needs_probe
+                    {
+                        self.foreground_retries -= 1;
+                        SetTimer(self.host, PLACEMENT_TIMER, 125, None);
+                    }
                 }
             }
         }
@@ -1387,10 +1399,7 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                 KillTimer(h, PLACEMENT_TIMER);
                 if SetTimer(h, PLACEMENT_TIMER, 125, None) == 0 {
                     surface::close();
-                    s.set_status(tr!(
-                        "Кнопка скрыта: Windows не подтвердила свободное место.",
-                        "Button hidden: Windows could not confirm free taskbar space."
-                    ));
+                    s.set_placement_status(PlacementStatus::Failed);
                 }
                 if m == WM_SETTINGCHANGE && s.ready {
                     s.apply_theme()
