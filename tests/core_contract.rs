@@ -264,6 +264,32 @@ fn profile_layout_round_trips_without_changing_the_v1_config() {
 }
 
 #[test]
+fn legacy_inline_layout_loads_and_moves_on_save() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("config.json");
+    let config = configured();
+    let mut json = serde_json::to_value(&config).unwrap();
+    json["profile_layout"] = "grid".into();
+    let legacy_bytes = serde_json::to_vec(&json).unwrap();
+    fs::write(&path, &legacy_bytes).unwrap();
+
+    assert_eq!(load_config(&path).unwrap(), config);
+    assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::Grid);
+    assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+    assert!(!path.with_file_name("profile-layout.json").exists());
+    save_config_if_current(&path, &config, &config).unwrap();
+    assert_eq!(load_profile_layout(&path).unwrap(), ProfileLayout::Grid);
+    assert_eq!(
+        serde_json::from_slice::<Config>(&fs::read(&path).unwrap()).unwrap(),
+        config
+    );
+
+    json["unexpected"] = true.into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(load_config(&path).is_err());
+}
+
+#[test]
 fn invalid_save_keeps_the_last_working_configuration_byte_for_byte() {
     let tmp = Scratch::new();
     let path = tmp.0.join("config.json");
