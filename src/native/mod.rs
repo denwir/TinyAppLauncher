@@ -91,7 +91,11 @@ const RETRY_MESSAGES_TIMER: usize = 77;
 const FOREGROUND_RETRIES: u8 = 3;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
 type Batch = (String, Vec<StepReport>);
-static REPORT: std::sync::Mutex<Option<Batch>> = std::sync::Mutex::new(None);
+// Only the holder of GATE can publish. Reserve room before starting work so
+// a slow UI can never discard a completed batch, even when notifications coalesce.
+const REPORT_CAPACITY: usize = 16;
+type Reports = std::sync::Mutex<std::collections::VecDeque<Batch>>;
+static REPORT: Reports = Reports::new(std::collections::VecDeque::new());
 static PROOF: std::sync::Mutex<Option<(u64, probe_process::Proof)>> = std::sync::Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const GEOMETRY_READY: u32 = WM_APP + 6;
@@ -136,17 +140,26 @@ impl PendingClick {
     }
 }
 
+fn report_queue(reports: &Reports) -> std::sync::MutexGuard<'_, std::collections::VecDeque<Batch>> {
+    reports.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn admit_report<'a>(reports: &Reports, guard: RunGuard<'a>) -> Option<RunGuard<'a>> {
+    (report_queue(reports).len() < REPORT_CAPACITY).then_some(guard)
+}
+
 fn publish_batch(
-    report: &std::sync::Mutex<Option<Batch>>,
+    reports: &Reports,
     guard: RunGuard<'_>,
     batch: Batch,
-    notify: impl FnOnce(),
+    post: impl FnOnce() -> bool,
+    fallback: impl FnOnce(),
 ) {
-    if let Ok(mut report) = report.lock() {
-        *report = Some(batch);
-    }
+    report_queue(reports).push_back(batch);
     drop(guard);
-    notify();
+    if !post() {
+        fallback();
+    }
 }
 
 fn launch_finished(worker: Option<&std::thread::JoinHandle<()>>) -> bool {
@@ -1123,15 +1136,32 @@ impl State {
             ));
             return;
         };
+        let Some(guard) = admit_report(&REPORT, guard) else {
+            // The UI's deferred-message path retries a failed wake after this call.
+            DEFER.set(DEFER.get() | (1 << 4));
+            self.set_status(tr!(
+                "Ожидается показ итогов. Повторите запуск.",
+                "Waiting to show launch results. Try again."
+            ));
+            return;
+        };
         let h = self.host as isize;
         self.set_status(&trf!("Запуск: {}", "Launching: {}", p.name));
         let r = std::thread::Builder::new()
             .name("profile-launch".into())
             .spawn(move || {
                 let result = run_profile_with(&p, launch::dispatch);
-                publish_batch(&REPORT, guard, (p.name, result), || {
-                    PostMessageW(h as HWND, DONE, 0, 0);
-                });
+                publish_batch(
+                    &REPORT,
+                    guard,
+                    (p.name, result),
+                    || PostMessageW(h as HWND, DONE, 0, 0) != 0,
+                    || {
+                        // Cross-thread SendNotifyMessage is asynchronous and does not
+                        // require a slot in the ordinary posted-message queue.
+                        SendNotifyMessageW(h as HWND, DONE, 0, 0);
+                    },
+                );
             });
         match r {
             Ok(worker) => self.launch_worker = Some(worker),
@@ -1450,24 +1480,25 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             0
         }
         DONE => {
-            let batch = REPORT.lock().ok().and_then(|mut m| m.take());
-            let Some((name, steps)) = batch else {
-                return 0;
-            };
+            // Drain the snapshot: deferred DONE messages may coalesce. Never hold
+            // the lock while showing a modal dialog or reentering the window proc.
+            let batches = std::mem::take(&mut *report_queue(&REPORT));
             with(|s| {
-                let errors: Vec<_> = steps
-                    .iter()
-                    .filter_map(|x| x.error.as_ref().map(|e| format!("{}: {}", x.name, e)))
-                    .collect();
-                let status = trf!(
-                    "{name}: передано Windows {}/{}.",
-                    "{name}: sent {}/{} to Windows.",
-                    steps.len() - errors.len(),
-                    steps.len()
-                );
-                s.set_status(&status);
-                if !errors.is_empty() {
-                    error(s.host, &format!("{}\n\n{}", status, errors.join("\n")));
+                for (name, steps) in batches {
+                    let errors: Vec<_> = steps
+                        .iter()
+                        .filter_map(|x| x.error.as_ref().map(|e| format!("{}: {}", x.name, e)))
+                        .collect();
+                    let status = trf!(
+                        "{name}: передано Windows {}/{}.",
+                        "{name}: sent {}/{} to Windows.",
+                        steps.len() - errors.len(),
+                        steps.len()
+                    );
+                    s.set_status(&status);
+                    if !errors.is_empty() {
+                        error(s.host, &format!("{}\n\n{}", status, errors.join("\n")));
+                    }
                 }
             });
             0
@@ -1620,15 +1651,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lost_notification_does_not_hold_the_launch_gate() {
+    fn coalesced_reports_preserve_errors_fifo_and_release_the_gate_before_fallback() {
         let gate = RunGate::new();
-        let report = std::sync::Mutex::new(None);
-        let guard = gate.try_enter().unwrap();
-        assert!(gate.try_enter().is_none());
-        publish_batch(&report, guard, ("first".into(), Vec::new()), || {});
-        let next = gate.try_enter().expect("notification is optional");
-        publish_batch(&report, next, ("second".into(), Vec::new()), || {});
-        assert_eq!(report.into_inner().unwrap().unwrap().0, "second");
+        let reports = Reports::default();
+        for n in 0..REPORT_CAPACITY {
+            let guard = admit_report(&reports, gate.try_enter().unwrap()).unwrap();
+            let batch = (
+                n.to_string(),
+                vec![StepReport {
+                    name: "fixture".into(),
+                    error: Some(n.to_string()),
+                }],
+            );
+            let mut retried = false;
+            publish_batch(
+                &reports,
+                guard,
+                batch,
+                || n != 0,
+                || {
+                    assert!(
+                        gate.try_enter().is_some(),
+                        "UI wake must not hold launch gate"
+                    );
+                    retried = true;
+                },
+            );
+            assert_eq!(retried, n == 0);
+        }
+        assert!(admit_report(&reports, gate.try_enter().unwrap()).is_none());
+        assert!(gate.try_enter().is_some());
+        let batches = std::mem::take(&mut *report_queue(&reports));
+        for (n, (name, steps)) in batches.into_iter().enumerate() {
+            assert_eq!(name, n.to_string());
+            assert_eq!(steps[0].error.as_ref().unwrap(), &name);
+        }
+        assert!(admit_report(&reports, gate.try_enter().unwrap()).is_some());
     }
 
     #[test]
