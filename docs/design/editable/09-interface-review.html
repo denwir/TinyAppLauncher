@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TinyAppLauncher — новые макеты</title>
+<style>
+:root{color-scheme:dark;--desk:#101725;--bg:#141c2b;--side:#192335;--card:#1d293b;--line:#2c3b51;--text:#eaf1fa;--muted:#aab8ca;--mint:#83ead4;--ink:#122829;--active:#203d43;--warn:#ffd29b}
+:root.light{color-scheme:light;--desk:#e0e8f1;--bg:#f5f7fb;--side:#edf2f8;--card:#fff;--line:#cbd6e5;--text:#18263c;--muted:#435672;--mint:#117366;--ink:#fff;--active:#dbeeea;--warn:#8b4513}
+@media(forced-colors:active){:root:root{--desk:Canvas;--bg:Canvas;--side:Canvas;--card:Canvas;--line:ButtonText;--text:CanvasText;--muted:CanvasText;--mint:Highlight;--ink:HighlightText;--active:Canvas;--warn:CanvasText}}
+*{box-sizing:border-box}body{margin:0;background:var(--desk);color:var(--text);font:14px/1.45 "Segoe UI",sans-serif}main{max-width:1120px;padding:27px 24px;margin:auto}
+h1,h2,h3,p{margin:0}h1{font-size:23px}h2{font-size:28px;line-height:1.13;overflow-wrap:anywhere}h3{font-size:17px}
+small,.muted{color:var(--muted)}small{font-size:12px}small.detail{display:block}.accent{color:var(--mint)}.error{color:var(--warn)}
+svg{width:16px;height:16px;flex:none;vertical-align:middle}.logo{width:19px;height:19px;vertical-align:middle}
+button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;min-height:34px;padding:6px 11px}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer}button:disabled{opacity:.5;cursor:default}
+button:hover:enabled,button[aria-pressed=true],button[aria-current=true]{background:var(--active);border-color:var(--mint)}
+:focus-visible{outline:2px solid var(--mint);outline-offset:2px}input{width:100%;caret-color:var(--mint)}[aria-invalid=true]{border-color:var(--warn)}
+.primary{background:var(--mint);color:var(--ink);border-color:var(--mint);font-weight:600}.primary:hover:enabled{background:var(--mint);filter:brightness(.91)}
+.square{width:34px;padding:0;flex:none}.flex{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.between{justify-content:space-between}
+.review{margin-bottom:16px}.review label{display:grid;gap:4px;font-size:12px;color:var(--muted)}.review select{font-size:14px;color:var(--text)}
+.window,.surface,dialog{background:var(--bg);border:1px solid var(--line);border-radius:8px}.window{overflow:hidden}
+.caption{background:var(--side);border-bottom:1px solid var(--line);padding:7px 12px;font-size:12px}.chrome{margin-left:auto;color:var(--muted)}
+.body{display:grid;grid-template-columns:215px minmax(0,1fr);min-height:435px}
+aside{background:var(--side);border-right:1px solid var(--line);padding:15px 12px;display:flex;flex-direction:column;gap:6px}.side-action{margin-top:auto;justify-content:start;text-align:left}
+.profile{justify-content:start;text-align:left;min-height:51px;background:transparent;border-color:transparent}.profile span{flex:1}
+.content{padding:24px;min-width:0}.content header p{margin-top:7px}.toolbar{margin:24px 0 8px}
+.label{font-size:12px;font-weight:600;color:var(--muted)}.mark{border-radius:8px;padding:6px 9px;color:var(--mint);background:var(--active);font-size:12px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:8px}.row{display:flex;align-items:center;gap:10px;padding:9px 11px;min-height:54px}.row+.row,.setting+.setting{border-top:1px solid var(--line)}.row.selected{background:var(--active)}.row:first-child{border-radius:7px 7px 0 0}.row:last-child{border-radius:0 0 7px 7px}
+.rowmain{border:0;background:transparent!important;justify-content:start;text-align:left;flex:1;min-width:0;padding:0}.rowmain span{overflow-wrap:anywhere}
+.appicon{display:grid;place-items:center;width:34px;height:34px;border:1px solid var(--line);border-radius:8px;color:var(--mint);background:var(--side);flex:none}
+.hint{margin-top:11px;font-size:12px;color:var(--muted)}footer{display:flex;align-items:center;gap:9px;justify-content:space-between;flex-wrap:wrap;padding:11px 14px;border-top:1px solid var(--line);background:var(--side)}footer .flex{margin-left:auto}
+.empty{display:grid;align-content:center;justify-items:center;gap:12px;min-height:335px;text-align:center}.empty .appicon{width:47px;height:47px}.empty .appicon svg{width:23px;height:23px}
+.setting{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 12px}.setting select{min-width:min(165px,100%)}.group{margin-top:16px}.group h3{margin-bottom:5px}.note{margin-top:11px;border:1px solid var(--line);border-radius:8px;padding:9px 11px;overflow-wrap:anywhere}
+.switch{display:inline-flex;align-items:center;gap:7px}.switch input{width:17px;min-height:17px;accent-color:var(--mint)}
+dialog{padding:0;width:min(510px,calc(100% - 24px));color:var(--text);max-height:calc(100% - 24px)}dialog::backdrop{background:#070c16ad}.dialog-head,.dialog-body{padding:16px 18px}.dialog-head{border-bottom:1px solid var(--line)}.dialog-body{display:grid;gap:13px}.dialog-body label{display:block;font-weight:600;margin-bottom:4px}dialog footer{justify-content:end}
+.path{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}.icons{display:grid;grid-template-columns:repeat(6,1fr);gap:7px}.icons button{min-height:39px;padding:0}
+.desktop{display:grid;grid-template-rows:1fr auto;min-height:425px;background:var(--side);border:1px solid var(--line);border-radius:8px;overflow:hidden}.stage{display:grid;place-items:end center;padding:12px 10px 6px}
+.taskbar{display:flex;justify-content:center;gap:7px;padding:5px;background:var(--card);border-top:1px solid var(--line)}.badge{width:40px;height:40px;padding:0;background:var(--active);border-color:var(--mint)}.badge img{width:26px;height:26px}
+.surface{width:min(310px,100%);padding:7px}.surface h2{font-size:13px;color:var(--muted);padding:5px 8px 7px}
+.tile,.menu button{width:100%;justify-content:start;text-align:left;border-color:transparent;background:transparent;min-height:35px}.menu .name,.tile .name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.tiles .tile{display:grid;justify-content:stretch;justify-items:center;align-content:center;min-height:77px;position:relative;padding:5px;background:var(--card);text-align:center}.tiles .name{font-size:12px;width:100%}.tiles .tile>svg{width:24px;height:24px;color:var(--mint)}.star{position:absolute;top:3px;right:5px;color:var(--mint)}.star svg{width:12px;height:12px}
+.divider{border-top:1px solid var(--line);margin:3px 4px}.anchor{position:relative}.popup{position:absolute;right:0;top:calc(100% + 5px);z-index:2;width:215px}
+.about-brand img{width:49px;height:49px}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(max-width:700px){main{padding:13px}.body{grid-template-columns:1fr;min-height:330px}aside{border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center}aside .profile{min-height:34px;padding:5px 7px}aside small{display:none}.side-action{margin:0}.content{padding:16px}.empty{min-height:250px}}
+@media(max-width:410px){.row{gap:5px;padding:6px}.row .grip{display:none}.row .square{width:27px}.path{grid-template-columns:1fr}.icons{grid-template-columns:repeat(4,1fr)}}
+</style>
+<body><main>
+<header class="review flex between"><div><h1>TinyAppLauncher</h1><p class="muted">Интерактивные макеты интерфейса</p></div>
+<div class="flex"><label>Экран или состояние <select id="scene"></select></label><label>Тема <select id="theme"><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label></div></header>
+<div id="preview"></div><p class="hint">Демонстрационные данные. Запуск программ и выбор файла имитируются в браузере.</p>
+<div class="sr" id="announcement" role="status"></div>
+</main><dialog id="modal" aria-labelledby="modal-title"></dialog>
+<script>
+"use strict";
+const scenes={draft:"Редактор · есть правки",editor:"Редактор · сохранено",first:"Первый запуск",empty:"Пустой профиль",add:"Добавить приложение",invalid:"Добавление · ошибка пути",profileMenu:"Действия профиля",appMenu:"Действия приложения",icons:"Выбор иконки",settings:"Общие настройки",list:"Виджет · список",grid:"Виджет · матрица",widgetEmpty:"Виджет · без профилей",context:"Контекстное меню",placement:"Положение виджета",layout:"Вид панели профилей",result:"Результат · частичный сбой",about:"О программе"};
+const paths={plus:"M12 5v14M5 12h14",more:"M5 12h.2m6.8 0h.2m6.8 0h.2",up:"m6 15 6-6 6 6",down:"m6 9 6 6 6-6",right:"m9 6 6 6-6 6",left:"m15 6-6 6 6 6",close:"m6 6 12 12M18 6 6 18",star:"m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z",play:"m7 4 14 8-14 8z",code:"m8 6-6 6 6 6m8-12 6 6-6 6",work:"M3 7h18v13H3zM8 7V4h8v3M3 12h18",grid:"M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",list:"M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1",note:"M5 3h14v18H5zM8 8h8m-8 4h8m-8 4h5",calc:"M5 3h14v18H5zM8 7h8m-8 5h1m3 0h1m3 0h1m-9 4h1m3 0h1m3 0h1",folder:"M3 6h7l2 2h9v12H3z",grip:"M9 6h.1m5.9 0h.1M9 12h.1m5.9 0h.1M9 18h.1m5.9 0h.1",check:"m4 12 5 5L20 6",info:"M12 11v6m0-10h.1M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20",bar:"M3 5h18v14H3zM3 15h18",settings:"M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8m0-5v2m0 14v2M3 12h2m14 0h2M6 6l1 1m10 10 1 1M6 18l1-1M17 7l1-1",warn:"M12 3 2 20h20zM12 9v4m0 3h.1",exit:"M11 4H4v16h7m3-12 4 4-4 4m-5-4h11",camera:"M3 7h5l2-3h4l2 3h5v13H3zM12 9a4 4 0 1 0 0 8 4 4 0 1 0 0-8"};
+const glyph=name=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[name]+'"/></svg>';
+const logo='<img class="logo" src="../../../assets/AppLauncher.svg" alt="">';
+const safe=value=>String(value).replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+function button(label,action,{icon,cls="",only=false,disabled=false,extra=""}={}){
+  return '<button type="button" class="'+cls+'" data-do="'+action+'" '+extra+(disabled?' disabled':'')+
+    (only?' aria-label="'+safe(label)+'" title="'+safe(label)+'"':'')+'>'+(icon?glyph(icon):'')+(only?'':safe(label))+'</button>';
+}
+const square=(label,action,icon,disabled=false)=>button(label,action,{icon,disabled,only:true,cls:"square"});
+const apps=[{name:"Блокнот",file:"notepad.exe",icon:"note"},{name:"Калькулятор",file:"calc.exe",icon:"calc"},{name:"Проводник",file:"explorer.exe",icon:"folder"}];
+const profiles=[{name:"Разработка",icon:"code"},{name:"Работа",icon:"work"},{name:"Графика и обработка фотографий",icon:"camera"}];
+const positions=["Слева","Справа","Перед значками","Рядом со значками"];
+const layouts=["Список","Матрица"];
+const widgetScenes=["list","grid","widgetEmpty","context","placement","layout"];
+const scene=document.querySelector("#scene"), theme=document.querySelector("#theme"), preview=document.querySelector("#preview"), modal=document.querySelector("#modal");
+const announce=text=>document.querySelector("#announcement").textContent=text;
+let screen,draft,saved,selected,status,settings,savedSettings,icon,savedIcon,title,savedTitle,editing,profileIndex,primary,savedPrimary,returnFocus;
+const dirty=()=>JSON.stringify(draft)!==JSON.stringify(saved)||JSON.stringify(settings)!==JSON.stringify(savedSettings)||icon!==savedIcon||title!==savedTitle||primary!==savedPrimary;
+scene.innerHTML=Object.entries(scenes).map(([id,label])=>'<option value="'+id+'">'+label+'</option>').join("");
+function reset(id){
+  saved=id==="empty"?[]:[...apps];draft=id==="draft"?[apps[0],apps[2],apps[1]]:[...saved];selected=1;status="";
+  settings={position:positions[3],layout:layouts[0],theme:"Как в Windows",language:"Русский",startup:false};
+  savedSettings={...settings};icon=savedIcon="code";title=savedTitle="Разработка";editing=false;profileIndex=primary=savedPrimary=0;
+}
+function go(id,fresh=false){
+  if(modal.open)modal.close();
+  if(fresh)reset(id);
+  screen=id;scene.value=id;history.replaceState(null,"","#"+id);render();
+  if(["add","invalid","icons","result","about"].includes(id))openModal(id);
+}
+function select(field,choices,label){
+  return '<select data-field="'+field+'" aria-label="'+label+'">'+choices.map(choice=>'<option'+(choice===settings[field]?' selected':'')+'>'+choice+'</option>').join("")+'</select>';
+}
+const setting=(name,help,control)=>'<div class="setting"><div><b>'+name+'</b>'+(help?'<small class="detail">'+help+'</small>':'')+'</div>'+control+'</div>';
+const group=(name,body)=>'<section class="group"><h3 class="label">'+name+'</h3><div class="panel">'+body+'</div></section>';
+function general(){
+  return '<header><h2>Общие настройки</h2><p class="muted">Запуск AppLauncher и внешний вид.</p></header>'+
+    group("Windows",setting("Запускать AppLauncher при входе","Появится значок. Профили сами не запускаются.",
+      '<label class="switch"><input type="checkbox" data-field="startup" aria-label="Запускать AppLauncher при входе"'+(settings.startup?' checked':'')+'>'+(settings.startup?'Включён':'Выключен')+'</label>')+
+      setting("Положение виджета","Значок появляется в свободной области основной панели задач.",select("position",positions,"Положение виджета")))+
+    group("Внешний вид",setting("Тема","Высокая контрастность Windows имеет приоритет.",select("theme",["Как в Windows","Светлая","Тёмная"],"Тема приложения"))+
+      setting("Язык интерфейса","",select("language",["Русский","English"],"Язык интерфейса"))+
+      setting("Вид панели профилей","",select("layout",layouts,"Вид панели профилей")))+
+    '<p class="note">Если значок скрыт, запустите <code>AppLauncher.exe --settings</code> из папки приложения.</p>';
+}
+function sidebar(first){
+  const count=[draft.length+" в списке","2 приложения","1 приложение"];
+  return '<aside><div class="flex between"><span class="label">ПРОФИЛИ</span>'+square("Создать профиль","new","plus")+'</div>'+
+    (first?'':profiles.map((profile,i)=>'<button type="button" class="profile" data-do="profile:'+i+'" aria-current="'+(screen!=="settings"&&i===profileIndex)+'">'+
+      '<span class="accent" style="flex:none">'+glyph(i===0?icon:profile.icon)+'</span><span><b>'+safe(i===0&&profileIndex===0?title:profile.name)+'</b><small class="detail">'+count[i]+'</small></span>'+
+      (i===primary?'<span class="accent" style="flex:none">'+glyph("star")+'<span class="sr">Основной профиль</span></span>':'')+'</button>').join(""))+
+    button("Общие настройки","go:settings",{cls:"side-action",icon:"settings",extra:'aria-current="'+(screen==="settings")+'"'})+'</aside>';
+}
+function empty(first){
+  return '<div class="empty"><span class="appicon">'+glyph(first?"grid":"list")+'</span><h2>'+(first?"Профилей пока нет":"В профиле пока нет приложений")+'</h2>'+
+    '<p class="muted">'+(first?"Создайте профиль для программ, которые открываете вместе.":"Добавьте программу или ярлык, чтобы заполнить порядок запуска.")+'</p>'+
+    button(first?"Создать профиль":"Добавить приложение",first?"new":"modal:add",{icon:"plus",cls:"primary"})+'</div>';
+}
+function actionsMenu(kind){
+  return '<div class="surface popup menu">'+(kind==="profileMenu"?
+    button("Переименовать","rename")+button("Сделать основным","main",{disabled:profileIndex===primary})+button("Удалить профиль…","modal:deleteProfile"):
+    button("Удалить из профиля…","modal:deleteApp"))+'</div>';
+}
+function editor(){
+  return '<header class="flex between"><div>'+(editing?'<input id="rename" aria-label="Название профиля" value="'+safe(title)+'">':'<h2>'+safe(title)+'</h2>')+
+    '<p class="muted">Приложения запускаются сверху вниз, без пауз.</p></div><div class="flex">'+
+    (profileIndex===primary?'<span class="mark">'+glyph("star")+' Основной профиль</span>':'')+
+    square("Иконка профиля","modal:icons",icon)+'<div class="anchor">'+square("Действия профиля","toggle:profileMenu","more")+
+    (screen==="profileMenu"?actionsMenu("profileMenu"):'')+'</div></div></header>'+
+    (draft.length?'<div class="toolbar flex between"><span class="label">ПОРЯДОК ЗАПУСКА · '+draft.length+'</span>'+button("Добавить приложение","modal:add",{icon:"plus"})+'</div>'+
+      '<div class="panel" aria-label="Порядок запуска">'+draft.map((app,i)=>
+        '<div class="row '+(i===selected?'selected':'')+'"><small>'+String(i+1).padStart(2,"0")+'</small><span class="grip muted">'+glyph("grip")+'</span>'+
+        '<button type="button" class="rowmain" data-do="row:'+i+'" aria-pressed="'+(i===selected)+'"><span class="appicon">'+glyph(app.icon)+'</span><span><b>'+safe(app.name)+'</b><small class="detail">'+safe(app.file)+'</small></span></button>'+
+        (i===selected?square("Переместить выше","move:-1","up",i===0)+square("Переместить ниже","move:1","down",i===draft.length-1)+
+          '<div class="anchor">'+square("Действия приложения","toggle:appMenu","more")+(screen==="appMenu"?actionsMenu("appMenu"):'')+'</div>':'')+'</div>'
+      ).join("")+'</div><p class="hint">Выберите приложение и используйте стрелки, чтобы изменить порядок.</p>':empty(false));
+}
+function windowView(){
+  const first=screen==="first",generalPage=screen==="settings",changed=dirty();
+  return '<section class="window" aria-label="Окно AppLauncher"><div class="caption flex">'+logo+
+    ' AppLauncher · Профили запуска <span class="chrome" aria-hidden="true">−　□　'+glyph("close")+'</span></div>'+
+    '<div class="body">'+sidebar(first)+'<section class="content">'+(first?empty(true):generalPage?general():editor())+'</section></div>'+
+    (first?'':'<footer><span class="muted">'+(changed?'<span class="accent">'+glyph("info")+'</span> Есть несохранённые изменения':safe(status||(generalPage?"Изменения вступят в силу после сохранения":"Все изменения сохранены")))+
+    '</span><div class="flex">'+(!generalPage&&saved.length?button(changed?"Запустить сохранённый профиль":"Запустить профиль","modal:result",{icon:"play"}):'')+
+    button("Отмена","cancel",{disabled:!changed})+button("Сохранить","save",{cls:"primary",disabled:!changed})+'</div></footer>')+'</section>';
+}
+function branch(label,id,iconName){
+  return '<button type="button" data-do="go:'+id+'">'+glyph(iconName)+'<span class="name">'+label+'</span>'+glyph("right")+'</button>';
+}
+function widget(){
+  let panel;
+  if(screen==="context"){
+    panel='<div class="surface menu" aria-label="Контекстное меню">'+button("Редактировать профили","go:editor",{icon:"list"})+
+      button("Панель запуска","openPanel",{icon:"play"})+branch("Положение виджета","placement","bar")+branch("Вид панели профилей","layout","grid")+
+      '<div class="divider"></div>'+button("О программе","modal:about",{icon:"info"})+button("Выход","exit",{icon:"exit"})+'</div>';
+  }else if(["placement","layout"].includes(screen)){
+    const field=screen==="placement"?"position":"layout";
+    panel='<div class="surface menu">'+button("Назад","go:context",{icon:"left"})+'<div class="divider"></div><h2>'+scenes[screen]+'</h2>'+
+      (field==="position"?positions:layouts).map((value,i)=>button(value,"choice:"+field+":"+i,{icon:settings[field]===value?"check":undefined,extra:'aria-pressed="'+(settings[field]===value)+'"'})).join("")+
+      '<small style="padding-left:8px">Выбор применяется сразу</small></div>';
+  }else{
+    const grid=screen==="grid";
+    panel='<div class="surface"><h2>Профили запуска</h2>'+
+      (screen==="widgetEmpty"?button("Создать профиль","new",{icon:"plus",cls:"tile"}):
+      '<div class="'+(grid?"tiles":"")+'">'+profiles.map((profile,i)=>
+        '<button type="button" class="tile" data-do="launch:'+i+'" title="'+safe(profile.name+(i===0?' — основной профиль':''))+'">'+glyph(profile.icon)+
+        '<span class="name">'+safe(profile.name)+'</span>'+(i===0?(grid?'<span class="star">'+glyph("star")+'<span class="sr">Основной профиль</span></span>':'<small class="accent">Основной</small>'):'')+'</button>').join("")+'</div>')+'</div>';
+  }
+  return '<section class="desktop" aria-label="Виджет на панели задач"><div class="stage">'+panel+'</div>'+
+    '<div class="taskbar"><button class="badge" type="button" data-do="launch:0" aria-label="Запустить основной профиль" title="Запустить основной профиль">'+logo+'</button>'+
+    square("Контекстное меню виджета","go:context","more")+'</div></section>';
+}
+function render(){
+  preview.innerHTML=widgetScenes.includes(screen)?widget():windowView();
+}
+function closeModal(){
+  if(!modal.open)return;
+  modal.close();
+  if(returnFocus?.isConnected)returnFocus.focus();
+}
+const iconChoices={code:"Код",work:"Работа",camera:"Камера",grid:"Плитки",folder:"Папка",note:"Заметки",calc:"Калькулятор",star:"Звезда",play:"Запуск",list:"Список",settings:"Настройки",bar:"Панель"};
+function openModal(id){
+  if(!modal.open)returnFocus=document.activeElement;
+  else modal.close();
+  let heading,body,actions;
+  const close=button("Закрыть","close");
+  if(id==="add"||id==="invalid"){
+    const invalid=id==="invalid";
+    heading="Добавить приложение";
+    body='<div><label for="app-path">Путь к приложению или ярлыку</label><div class="path">'+
+      '<input id="app-path" autofocus spellcheck="false" aria-describedby="path-help"'+(invalid?' aria-invalid="true" value="C:\\Tools\\Editor.txt"':'')+'>'+
+      button("Обзор…","modal:browse",{icon:"folder"})+'</div><small id="path-help" class="detail '+(invalid?'error':'')+'">'+
+      (invalid?'Выберите файл .exe или ярлык .lnk. Файлы .txt не поддерживаются.':'Файл .exe или ярлык .lnk')+'</small></div>'+
+      '<div><label for="app-name">Название в списке</label><input id="app-name" aria-describedby="name-error"'+(invalid?' value="Редактор"':'')+'><small class="error" id="name-error"></small></div>'+
+      '<p class="muted">Приложение появится в конце списка.</p>';
+    actions=button("Отмена","close")+button("Добавить","addApp",{cls:"primary",icon:"plus"});
+  }else if(id==="icons"){
+    heading="Иконка профиля";
+    body='<div class="icons">'+Object.entries(iconChoices).map(([key,name])=>button(name,"icon:"+key,{icon:key,only:true,extra:'aria-pressed="'+(key===icon)+'"'+(key===icon?' autofocus':'')})).join("")+'</div>';
+    actions=button("Готово","close",{cls:"primary"});
+  }else if(id==="result"){
+    heading="Результат запуска";
+    const failed=saved.some(app=>app.file==="calc.exe")?1:0;
+    body='<div><h3>Windows приняла '+(saved.length-failed)+' из '+saved.length+' команд запуска</h3><p class="muted">'+safe(savedTitle)+' · команды отправлены в сохранённом порядке</p></div>'+
+      '<div class="panel">'+saved.map(app=>{
+        const missing=app.file==="calc.exe";
+        return '<div class="row"><span class="'+(missing?"error":"accent")+'">'+glyph(missing?"warn":"check")+'</span><span><b>'+safe(app.name)+'</b><small class="detail">'+
+          (missing?"Windows не нашла файл calc.exe. Проверьте путь или добавьте приложение заново.":"Команда принята")+'</small></span></div>';
+      }).join("")+'</div>';
+    actions=button("Редактировать профиль","go:editor")+close;
+  }else if(id==="about"){
+    heading="О программе";
+    body='<div class="flex about-brand">'+logo+'<div><h3>AppLauncher</h3><p class="muted">Запуск приложений по профилям</p></div></div>'+
+      '<div class="note"><b>Версия 0.2.0</b><p class="muted">Объединяйте приложения в профили и запускайте их по порядку одним действием.</p></div>';
+    actions=button("Закрыть","close",{cls:"primary",extra:"autofocus"});
+  }else if(id==="browse"){
+    heading="Выбор файла Windows";
+    body='<p class="muted">Пример выбора в системном диалоге.</p><div class="panel row">'+glyph("note")+' Блокнот · notepad.exe</div>';
+    actions=button("Отмена","modal:add")+button("Открыть","browsePick",{cls:"primary"});
+  }else{
+    const isApp=id==="deleteApp";
+    heading=isApp?"Удалить приложение из профиля?":"Удалить профиль?";
+    body='<p>'+safe(isApp?draft[selected]?.name:title)+'</p><p class="muted">Изменение вступит в силу после сохранения.</p>';
+    actions=button("Отмена","close",{extra:"autofocus"})+button("Удалить",isApp?"deleteApp":"deleteProfile");
+  }
+  modal.innerHTML='<header class="dialog-head flex between"><h3 id="modal-title">'+heading+'</h3>'+square("Закрыть","close","close")+'</header><div class="dialog-body">'+body+'</div><footer>'+actions+'</footer>';
+  modal.showModal();
+}
+function addApp(){
+  const path=modal.querySelector("#app-path"),name=modal.querySelector("#app-name");
+  if(!/\.(exe|lnk)$/i.test(path.value.trim())){
+    path.setAttribute("aria-invalid","true");
+    const help=modal.querySelector("#path-help");
+    help.classList.add("error");help.textContent="Укажите файл .exe или ярлык .lnk.";
+    path.focus();return;
+  }
+  if(name.value.trim().length>160){
+    name.setAttribute("aria-invalid","true");
+    modal.querySelector("#name-error").textContent="Введите не более 160 символов.";
+    name.focus();return;
+  }
+  const file=path.value.trim().split(/[\\/]/).at(-1);
+  draft.push({name:name.value.trim()||file.replace(/\.[^.]+$/,""),file,icon:"note"});
+  selected=draft.length-1;go("editor");focusAction("row:"+selected);
+}
+const focusAction=action=>preview.querySelector('[data-do="'+action+'"]:enabled')?.focus();
+function act(action){
+  const [kind,value,index]=action.split(":");
+  if(kind==="go"){go(value);return;}
+  if(kind==="modal"){openModal(value);return;}
+  if(kind==="toggle"){
+    go(screen===value?"editor":value);
+    const item=preview.querySelector(".popup button:enabled");
+    if(item)item.focus();else focusAction(action);
+    return;
+  }
+  if(kind==="profile"){
+    profileIndex=Number(value);title=savedTitle=profiles[profileIndex].name;icon=savedIcon=profiles[profileIndex].icon;
+    go("editor");return;
+  }
+  if(kind==="row"){selected=Number(value);render();focusAction(action);return;}
+  if(kind==="launch"){if(screen==="widgetEmpty"){act("new");return;}openModal("result");return;}
+  if(kind==="choice"){
+    settings[value]=(value==="position"?positions:layouts)[Number(index)];savedSettings[value]=settings[value];
+    announce("Сохранено: "+settings[value]);render();focusAction(action);return;
+  }
+  if(kind==="move"){
+    const next=selected+Number(value);
+    if(next<0||next>=draft.length)return;
+    [draft[selected],draft[next]]=[draft[next],draft[selected]];selected=next;
+    render();announce("Приложение на позиции "+(selected+1));
+    focusAction(preview.querySelector('[data-do="'+action+'"]:enabled')?action:"row:"+selected);return;
+  }
+  if(kind==="icon"){
+    icon=value;
+    render();returnFocus=preview.querySelector('[data-do="modal:icons"]');
+    modal.querySelectorAll(".icons button").forEach(control=>control.setAttribute("aria-pressed",String(control.dataset.do===action)));
+    return;
+  }
+  switch(kind){
+    case "close":closeModal();break;
+    case "rename":editing=true;go("editor");preview.querySelector("#rename").select();break;
+    case "new":
+      profileIndex=0;draft=[];saved=[];title="Новый профиль";savedTitle="";editing=true;go("empty");
+      preview.querySelector("#rename").select();break;
+    case "main":primary=profileIndex;go("editor");announce("Основной профиль выбран");break;
+    case "save":saved=[...draft];savedSettings={...settings};savedIcon=icon;savedTitle=title;savedPrimary=primary;status="Изменения сохранены";render();announce(status);break;
+    case "cancel":draft=[...saved];settings={...savedSettings};icon=savedIcon;title=savedTitle;primary=savedPrimary;status="Правки отменены";render();announce(status);break;
+    case "addApp":addApp();break;
+    case "deleteApp":draft.splice(selected,1);selected=Math.max(0,Math.min(selected,draft.length-1));go("editor");break;
+    case "deleteProfile":go("first");break;
+    case "browsePick":openModal("add");modal.querySelector("#app-path").value="C:\\Windows\\System32\\notepad.exe";modal.querySelector("#app-name").value="Блокнот";break;
+    case "openPanel":go(settings.layout==="Матрица"?"grid":"list");preview.querySelector(".tile")?.focus();break;
+    case "exit":go("editor");announce("Макет меню закрыт");break;
+  }
+}
+scene.addEventListener("change",()=>go(scene.value,true));
+theme.addEventListener("change",()=>document.documentElement.classList.toggle("light",theme.value==="light"));
+preview.addEventListener("input",event=>{
+  if(event.target.id==="rename")title=event.target.value;
+});
+preview.addEventListener("change",event=>{
+  const field=event.target.dataset.field;
+  if(!field)return;
+  settings[field]=field==="startup"?event.target.checked:event.target.value;
+  render();preview.querySelector('[data-field="'+field+'"]')?.focus();
+});
+document.addEventListener("click",event=>{
+  const control=event.target.closest("[data-do]");
+  if(control)act(control.dataset.do);
+});
+preview.addEventListener("contextmenu",event=>{
+  if(event.target.closest(".badge")){event.preventDefault();go("context");preview.querySelector(".menu button")?.focus();}
+});
+preview.addEventListener("keydown",event=>{
+  if(event.key==="Enter"&&event.target.id==="rename"){
+    title=event.target.value.trim()||title;editing=false;render();return;
+  }
+  if(event.key==="Escape"&&["profileMenu","appMenu"].includes(screen)){const menu=screen;go("editor");focusAction("toggle:"+menu);return;}
+  if(event.key==="Escape"&&widgetScenes.includes(screen)){go("context");focusAction("openPanel");return;}
+  const tiles=[...preview.querySelectorAll(".tile")],i=tiles.indexOf(event.target),columns=screen==="grid"?3:1;
+  if(i<0)return;
+  const offset={ArrowLeft:columns===3?-1:0,ArrowRight:columns===3?1:0,ArrowUp:-columns,ArrowDown:columns}[event.key];
+  if(offset===undefined)return;
+  event.preventDefault();
+  const next=i+offset;
+  if(Math.abs(offset)===1&&columns===3&&Math.floor(i/columns)!==Math.floor(next/columns))return;
+  tiles[next]?.focus();
+});
+modal.addEventListener("keydown",event=>{
+  if(event.key==="Enter"&&["app-path","app-name"].includes(event.target.id)){event.preventDefault();addApp();}
+});
+modal.addEventListener("cancel",event=>{event.preventDefault();closeModal();});
+const query=new URLSearchParams(location.search);
+if(query.get("theme")==="light"){theme.value="light";document.documentElement.classList.add("light");}
+const initial=location.hash.slice(1);
+go(Object.hasOwn(scenes,initial)?initial:"draft",true);
+</script>
+</body></html>

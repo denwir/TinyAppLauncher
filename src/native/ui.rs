@@ -47,6 +47,7 @@ const ADD_DESC: usize = 67;
 const ADD_HINT: usize = 68;
 const ADD_CLOSE: usize = 69;
 const NAME_FRAME: usize = 70;
+const PROFILE_NAME_LABEL: usize = 76;
 const HINT: usize = 52;
 const MARK: usize = 53;
 const PRIMARY: usize = 18;
@@ -116,6 +117,12 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     ),
     (TITLE, "STATIC", ("", ""), LABEL),
     (DESC, "STATIC", ("", ""), LABEL),
+    (
+        PROFILE_NAME_LABEL,
+        "STATIC",
+        ("Название профиля", "Profile name"),
+        LABEL,
+    ),
     // Win32 puts new siblings below existing ones. The edit stays above its frame.
     (NAME, "EDIT", ("", ""), EDIT),
     (NAME_FRAME, "STATIC", ("", ""), LABEL | WS_CLIPSIBLINGS),
@@ -126,12 +133,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         BTN,
     ),
     (PRIMARY, "BUTTON", PRIMARY_LABEL, BTN),
-    (
-        MORE,
-        "BUTTON",
-        ("Действия с профилем", "Profile actions"),
-        BTN,
-    ),
+    (MORE, "BUTTON", ("Действия профиля", "Profile actions"), BTN),
     (SECTION, "STATIC", ("", ""), LABEL),
     (
         ADD_APP,
@@ -151,10 +153,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     (
         APP_LIST_EMPTY,
         "STATIC",
-        (
-            "В профиле пока нет приложений. Добавьте EXE или ярлык.",
-            "This profile is empty. Add an EXE or shortcut.",
-        ),
+        ("В профиле пока нет приложений", "This profile is empty"),
         LABEL,
     ),
     (ROW_UP, "BUTTON", ("Переместить выше", "Move up"), BTN),
@@ -162,7 +161,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     (
         ROW_MINUS,
         "BUTTON",
-        ("Действия с приложением", "Application actions"),
+        ("Действия приложения", "Application actions"),
         BTN,
     ),
     (HINT, "STATIC", ("", ""), LABEL),
@@ -192,7 +191,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     (
         PLACE,
         "STATIC",
-        ("Размещение кнопки", "Taskbar button placement"),
+        ("Положение виджета", "Widget placement"),
         LABEL,
     ),
     (PLACE_VALUE, "BUTTON", ("Справа", "Right"), BTN),
@@ -201,15 +200,13 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         GENERAL_HINT,
         "STATIC",
         (
-            "Без кнопки откройте настройки: AppLauncher.exe --settings",
-            "Without the button, open settings: AppLauncher.exe --settings",
+            "Если значок скрыт, запустите AppLauncher.exe --settings из папки приложения.",
+            "If the icon is hidden, run AppLauncher.exe --settings from the application folder.",
         ),
         LABEL,
     ),
     (THEME_LABEL, "STATIC", ("Тема", "Theme"), LABEL),
     (THEME, "BUTTON", ("Как в Windows", "Windows default"), BTN),
-    (PROFILE_LAYOUT_LABEL, "STATIC", PROFILE_LAYOUT_TITLE, LABEL),
-    (PROFILE_LAYOUT_VALUE, "BUTTON", ("Список", "List"), BTN),
     (
         LANGUAGE_LABEL,
         "STATIC",
@@ -217,6 +214,8 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         LABEL,
     ),
     (LANGUAGE_VALUE, "BUTTON", ("Русский", "Russian"), BTN),
+    (PROFILE_LAYOUT_LABEL, "STATIC", PROFILE_LAYOUT_TITLE, LABEL),
+    (PROFILE_LAYOUT_VALUE, "BUTTON", ("Список", "List"), BTN),
     (
         BACK_TO_LIST,
         "BUTTON",
@@ -431,7 +430,6 @@ impl State {
             .unwrap_or_else(|| s.to_owned());
         self.status = message;
         if self.ready {
-            self.label(NOTE, &self.status);
             self.layout();
         }
     }
@@ -551,6 +549,26 @@ impl State {
         }));
     }
     pub(super) unsafe fn layout(&self) {
+        let dirty = self.has_unsaved_changes();
+        let changed = tr!("Есть несохранённые изменения", "You have unsaved changes");
+        let note = match (self.status.is_empty(), dirty) {
+            (true, true) => changed.to_owned(),
+            (false, true) => format!("{changed}\n{}", self.status),
+            _ => self.status.clone(),
+        };
+        if !note.is_empty() {
+            self.label(NOTE, &note);
+        }
+        self.label(
+            RUN,
+            if dirty {
+                tr!("Запустить сохранённый профиль", "Run saved profile")
+            } else {
+                tr!("Запустить профиль", "Run profile")
+            },
+        );
+        EnableWindow(self.ctl(SAVE), (dirty && self.load_error.is_none()) as i32);
+        EnableWindow(self.ctl(33), dirty as i32);
         let mut r = RECT::default();
         GetClientRect(self.host, &mut r);
         let d = self.dpi.max(96) as i32;
@@ -602,8 +620,9 @@ impl State {
             let icon_left = primary_left - button_gap - button_size;
             let title_width = icon_left - x - 5;
             if rename {
-                pos(NAME_FRAME, x, 20, title_width, 41);
-                pos(NAME, x + 10, 31, title_width - 20, 20);
+                pos(PROFILE_NAME_LABEL, x, 7, title_width, 18);
+                pos(NAME_FRAME, x, 27, title_width, 34);
+                pos(NAME, x + 10, 34, title_width - 20, 20);
             } else {
                 pos(TITLE, x, 20, title_width, 41);
             }
@@ -618,16 +637,20 @@ impl State {
             pos(MORE, menu_left, button_top, button_size, button_size);
             pos(DESC, x, 63, area, 24);
             pos(SECTION, x, 106, area - add - 12, 34);
-            pos(ADD_APP, width - 27 - add, 106, add, 34);
             if n == 0 {
-                pos(APP_LIST_EMPTY, x, 150, area, 74);
+                pos(APP_LIST_EMPTY, x, 138, area, 56);
+                pos(ADD_APP, x + (area - add) / 2, 208, add, 34);
             } else {
+                pos(ADD_APP, width - 27 - add, 106, add, 34);
                 let list_h = (n as i32 * 59).min((foot - 198).max(59));
                 pos(APPS, x, 150, area, list_h);
                 pos(HINT, x, 150 + list_h + 9, area, 28);
                 // Buttons are positioned independently below from the native selected row.
             }
-            pos(RUN, width - 388, height - 49, 168, 34);
+            let run_width = if dirty { 255 } else { 168 };
+            if IsWindowEnabled(self.ctl(RUN)) != 0 {
+                pos(RUN, width - 220 - run_width, height - 49, run_width, 34);
+            }
             pos(33, width - 210, height - 49, 74, 34);
             pos(SAVE, width - 126, height - 49, 109, 34);
         } else if page == Page::Profiles {
@@ -639,37 +662,37 @@ impl State {
             pos(EMPTY, x, y + 76, area, 38);
             pos(HINT, x + 8, y + 119, area - 16, 46);
             pos(NEW_PROFILE, c - 105, y + 177, 210, 38);
-            if self.draft != self.config {
+            if dirty {
                 pos(33, width - 224, height - 48, 86, 34);
                 pos(SAVE, width - 130, height - 48, 106, 34);
             }
         } else {
             pos(TITLE, x, 20, area, 46);
             pos(DESC, x, 69, area, 24);
-            pos(SECTION, x, 99, area, 24);
-            pos(AUTOSTART_LABEL, x, 124, area - 98, 56);
-            pos(STARTUP, width - 125, 124, 98, 56);
-            pos(PLACE, x, 180, area - 172, 56);
-            pos(PLACE_VALUE, width - 199, 180, 172, 56);
-            pos(APPEARANCE, x, 241, area, 26);
-            pos(THEME_LABEL, x, 270, area - 152, 56);
-            pos(THEME, width - 179, 270, 152, 56);
-            pos(PROFILE_LAYOUT_LABEL, x, 326, area - 152, 40);
-            pos(PROFILE_LAYOUT_VALUE, width - 179, 326, 152, 40);
-            pos(LANGUAGE_LABEL, x, 366, area - 152, 40);
-            pos(LANGUAGE_VALUE, width - 179, 366, 152, 40);
-            if foot >= 436 {
-                pos(GENERAL_HINT, x, 412, area, 24);
+            pos(SECTION, x, 93, area, 22);
+            pos(AUTOSTART_LABEL, x, 115, area - 98, 56);
+            pos(STARTUP, width - 125, 115, 98, 56);
+            pos(PLACE, x, 171, area - 172, 56);
+            pos(PLACE_VALUE, width - 199, 171, 172, 56);
+            pos(APPEARANCE, x, 231, area, 24);
+            pos(THEME_LABEL, x, 255, area - 152, 56);
+            pos(THEME, width - 179, 255, 152, 56);
+            pos(LANGUAGE_LABEL, x, 311, area - 152, 40);
+            pos(LANGUAGE_VALUE, width - 179, 311, 152, 40);
+            pos(PROFILE_LAYOUT_LABEL, x, 351, area - 152, 40);
+            pos(PROFILE_LAYOUT_VALUE, width - 179, 351, 152, 40);
+            if foot >= 423 {
+                pos(GENERAL_HINT, x, 398, area, (foot - 398).min(44));
             }
             pos(33, width - 224, height - 48, 86, 34);
             pos(SAVE, width - 130, height - 48, 106, 34);
         }
         let foot_width = if page == Page::Profiles && !self.draft.profiles.is_empty() {
-            width - 420
+            width - if dirty { 497 } else { 410 }
         } else {
             width - 270
         };
-        if self.status.is_empty() {
+        if note.is_empty() {
             pos(FOOT, 18, height - 50, foot_width, 37);
         } else {
             pos(NOTE, 18, height - 53, foot_width, 45);
@@ -821,8 +844,8 @@ impl State {
                             p.apps.len()
                         ),
                         tr!(
-                            "Перетащите строку за ручку или используйте стрелки.",
-                            "Drag a row by its handle or use the arrow buttons."
+                            "Выберите приложение и используйте стрелки или перетащите строку за ручку.",
+                            "Select an application and use the arrows, or drag the row by its handle."
                         ),
                     )
                 } else if !editable {
@@ -840,8 +863,8 @@ impl State {
                     )
                 } else {
                     (
-                        tr!("Начните с первого профиля", "Create your first profile"),
-                        tr!("Профиль объединяет приложения, которые вы открываете вместе.", "A profile groups the applications you open together."),
+                        "",
+                        "",
                         String::new(),
                         tr!("Создайте профиль, добавьте приложения и расставьте их в нужном порядке.", "Create a profile, add applications, and arrange them in order."),
                     )
@@ -878,13 +901,10 @@ impl State {
                         "Изменения вступят в силу после сохранения",
                         "Save to apply your changes"
                     )
-                } else if self.draft.startup {
-                    tr!(
-                        "Автозапуск AppLauncher · только значок",
-                        "AppLauncher starts at sign-in · icon only"
-                    )
+                } else if p.is_some() {
+                    tr!("Все изменения сохранены", "All changes saved")
                 } else {
-                    tr!("Автозапуск выключен", "Start at sign-in is off")
+                    ""
                 },
             ),
             (
@@ -968,7 +988,6 @@ impl State {
             PROFILE_LAYOUT_VALUE,
             THEME,
             LANGUAGE_VALUE,
-            SAVE,
             MORE,
             PROFILE_ICON,
             PRIMARY,
@@ -1008,13 +1027,16 @@ impl State {
             .primary
             .and_then(|id| self.draft.profiles.iter().position(|p| p.id == id))
             .unwrap_or(0);
-        PAGE.set(Page::Profiles);
         RENAMING.set(false);
         self.set_status("");
         self.refresh();
     }
+    fn has_unsaved_changes(&self) -> bool {
+        self.config != self.draft || self.profile_layout != self.draft_layout
+    }
+
     pub(super) unsafe fn may_close(&self) -> bool {
-        (self.config == self.draft && self.profile_layout == self.draft_layout)
+        !self.has_unsaved_changes()
             || confirm(
                 self.host,
                 tr!(
@@ -1292,6 +1314,7 @@ impl State {
                 }
                 self.label(TITLE, &v);
                 self.sync_profiles();
+                self.layout();
             }
             NAME if event == EN_KILLFOCUS as usize && RENAMING.replace(false) => {
                 self.update_page();
@@ -1348,6 +1371,7 @@ impl State {
                     );
                     InvalidateRect(list, null(), 0);
                     self.update_page();
+                    self.layout();
                     InvalidateRect(self.ctl(PROFILE_ICON), null(), 0);
                 }
             }
@@ -1415,10 +1439,17 @@ impl State {
                     ROW_MINUS,
                     &[(
                         ROW_MINUS,
-                        tr!("Убрать из профиля", "Remove from profile"),
+                        tr!("Убрать из профиля…", "Remove from profile…"),
                         true,
                     )],
                 ) == ROW_MINUS
+                    && confirm(
+                        self.host,
+                        tr!(
+                            "Убрать приложение из профиля? Изменение вступит в силу после сохранения.",
+                            "Remove the application from the profile? The change takes effect after saving."
+                        ),
+                    )
                 {
                     self.command(ROW_MINUS, 2);
                 }
@@ -1516,6 +1547,7 @@ impl State {
                 self.draft.theme = *theme;
                 self.update_page();
                 self.apply_theme();
+                self.layout();
             }
             SAVE => self.save(),
             LANGUAGE_VALUE => {
@@ -1528,6 +1560,7 @@ impl State {
                 {
                     self.draft.language = *language;
                     self.update_page();
+                    self.layout();
                 }
             }
             RUN if PAGE.get() == Page::Profiles => {

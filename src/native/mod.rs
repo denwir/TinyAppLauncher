@@ -1494,19 +1494,35 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             let batches = std::mem::take(&mut *report_queue(&REPORT));
             with(|s| {
                 for (name, steps) in batches {
-                    let errors: Vec<_> = steps
-                        .iter()
-                        .filter_map(|x| x.error.as_ref().map(|e| format!("{}: {}", x.name, e)))
-                        .collect();
+                    let accepted = steps.iter().filter(|step| step.error.is_none()).count();
                     let status = trf!(
-                        "{name}: передано Windows {}/{}.",
-                        "{name}: sent {}/{} to Windows.",
-                        steps.len() - errors.len(),
+                        "{name}: Windows приняла {accepted} из {} команд запуска.",
+                        "{name}: Windows accepted {accepted} of {} launch requests.",
                         steps.len()
                     );
                     s.set_status(&status);
-                    if !errors.is_empty() {
-                        error(s.host, &format!("{}\n\n{}", status, errors.join("\n")));
+                    if accepted < steps.len() {
+                        let mut details = status;
+                        for (index, step) in steps.iter().enumerate() {
+                            if let Some(reason) = &step.error {
+                                details.push_str(&format!(
+                                    "\n\n{}. {}\n{}",
+                                    index + 1,
+                                    step.name,
+                                    reason
+                                ));
+                            }
+                        }
+                        details.push_str(tr!(
+                            "\n\nПроверьте путь или ярлык в редакторе профилей.",
+                            "\n\nCheck the path or shortcut in the profile editor."
+                        ));
+                        MessageBoxW(
+                            s.host,
+                            w(&details).as_ptr(),
+                            w(tr!("Результат запуска", "Launch result")).as_ptr(),
+                            MB_OK | MB_ICONWARNING,
+                        );
                     }
                 }
             });

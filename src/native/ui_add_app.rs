@@ -5,8 +5,11 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 
 const TITLE_TEXT: Text = ("Добавить приложение", "Add application");
 const WIDTH: i32 = 560;
-const HEIGHT: i32 = 324;
+const HEIGHT: i32 = 363;
 const BOX_HEIGHT: i32 = 35;
+pub(super) const PATH_HELP: usize = 90;
+pub(super) const NAME_HELP: usize = 91;
+const PATH_FORMATS: Text = ("Файл .exe или ярлык .lnk", "An .exe file or .lnk shortcut");
 const CONTROLS: &[(usize, &str, Text, u32)] = &[
     (ADD_TITLE, "STATIC", TITLE_TEXT, LABEL),
     (
@@ -29,6 +32,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
     ),
     (PATH, "EDIT", ("", ""), WS_TABSTOP | ES_AUTOHSCROLL as u32),
     (BROWSE, "BUTTON", ("Обзор…", "Browse…"), BTN),
+    (PATH_HELP, "STATIC", PATH_FORMATS, LABEL),
     (
         NAME_LABEL,
         "STATIC",
@@ -41,6 +45,7 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         ("", ""),
         WS_TABSTOP | ES_AUTOHSCROLL as u32,
     ),
+    (NAME_HELP, "STATIC", ("", ""), LABEL),
     (
         ADD_HINT,
         "STATIC",
@@ -86,7 +91,7 @@ pub(in crate::native) unsafe fn focus() {
 }
 
 pub(super) fn field(id: usize) -> RECT {
-    let (top, right) = if id == PATH { (116, 439) } else { (185, 536) };
+    let (top, right) = if id == PATH { (116, 439) } else { (207, 536) };
     RECT {
         left: 24,
         top,
@@ -189,10 +194,12 @@ unsafe fn layout(h: HWND, data: &Dialog) {
         (ADD_DESC, 24, 61, 512, 24),
         (PATH_LABEL, 24, 92, 415, 22),
         (BROWSE, 447, 116, 89, BOX_HEIGHT),
-        (NAME_LABEL, 24, 161, 512, 22),
-        (ADD_HINT, 24, 229, 512, 25),
-        (ABORT_APP, 345, 266, 83, 34),
-        (COMMIT_APP, 438, 266, 98, 34),
+        (PATH_HELP, 24, 153, 512, 19),
+        (NAME_LABEL, 24, 181, 512, 22),
+        (NAME_HELP, 24, 244, 512, 19),
+        (ADD_HINT, 24, 267, 512, 25),
+        (ABORT_APP, 345, 305, 83, 34),
+        (COMMIT_APP, 438, 305, 98, 34),
     ] {
         MoveWindow(GetDlgItem(h, id as i32), u(x), u(y), u(width), u(height), 0);
     }
@@ -352,7 +359,14 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let id = wp & 0xffff;
             match id {
                 PATH | APP_NAME => {
-                    if matches!((wp >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) {
+                    if (wp >> 16) as u32 == EN_CHANGE {
+                        let (help, message) = if id == PATH {
+                            (PATH_HELP, localize(PATH_FORMATS))
+                        } else {
+                            (NAME_HELP, "")
+                        };
+                        SetDlgItemTextW(h, help as i32, w(message).as_ptr());
+                    } else if matches!((wp >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) {
                         InvalidateRect(h, null(), 0);
                     }
                 }
@@ -391,7 +405,8 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         None
                     };
                     if let Some((id, message)) = invalid {
-                        error(h, message);
+                        let help = if id == PATH { PATH_HELP } else { NAME_HELP };
+                        SetDlgItemTextW(h, help as i32, w(message).as_ptr());
                         SetFocus(GetDlgItem(h, id as i32));
                     } else {
                         let data = &*(GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog);

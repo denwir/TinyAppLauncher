@@ -141,12 +141,7 @@ impl Canvas {
         let mut r = self.r;
         let upper = matches!(
             id,
-            STARTUP
-                | AUTOSTART_LABEL
-                | THEME
-                | THEME_LABEL
-                | PROFILE_LAYOUT_LABEL
-                | PROFILE_LAYOUT_VALUE
+            STARTUP | AUTOSTART_LABEL | THEME | THEME_LABEL | LANGUAGE_LABEL | LANGUAGE_VALUE
         );
         if save != 0 {
             IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
@@ -750,19 +745,13 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             p.text,
             ONE,
         ),
-        DESC | ADD_DESC | ADD_HINT => a.txt(&t, 0, 0, w, h, 13, false, p.muted, ONE),
-        12 | SECTION | APPEARANCE => a.txt(&t, 0, 0, w, h, 12, true, p.quiet, ONE),
-        FOOT if PAGE.get() == Page::Profiles => {
-            a.toggle(
-                0,
-                (h - 18) / 2,
-                if STARTUP_ON.get() { 1.0 } else { 0.0 },
-                p.panel,
-                false,
-                false,
-            );
-            a.txt(&t, 43, 0, w - 43, h, 12, false, p.muted, ONE);
+        DESC | ADD_DESC | ADD_HINT | PROFILE_NAME_LABEL => {
+            a.txt(&t, 0, 0, w, h, 13, false, p.muted, ONE);
         }
+        add_app::PATH_HELP | add_app::NAME_HELP => {
+            a.txt(&t, 0, 0, w, h, 12, false, p.text, ONE);
+        }
+        12 | SECTION | APPEARANCE => a.txt(&t, 0, 0, w, h, 12, true, p.quiet, ONE),
         FOOT | NOTE => a.txt(
             &t,
             0,
@@ -793,7 +782,17 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                 DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS,
             )
         }
-        HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
+        HINT => a.txt(
+            &t,
+            0,
+            0,
+            w,
+            h,
+            12,
+            false,
+            p.muted,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        ),
         EMPTY => a.txt(&t, 0, 0, w, h, 25, true, p.text, CENTER),
         MARK => {
             a.round(a.r, p.base, p.active, p.line);
@@ -824,7 +823,17 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
             a.round(a.r, p.base, p.card, p.line);
             a.txt(&t, 16, 6, w - 32, h - 12, 14, false, p.muted, CENTER);
         }
-        GENERAL_HINT => a.txt(&t, 0, 0, w, h, 12, false, p.muted, ONE),
+        GENERAL_HINT => a.txt(
+            &t,
+            0,
+            0,
+            w,
+            h,
+            12,
+            false,
+            p.muted,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        ),
         LANGUAGE_LABEL | PROFILE_LAYOUT_LABEL => {
             a.setting_row(id);
             a.txt(&t, 13, 0, w - 22, h, 14, true, p.text, ONE);

@@ -260,7 +260,11 @@ fn make_rows(c: &Config, layout: ProfileLayout, page: Page) -> Vec<Row> {
     };
     if page == Page::Context {
         return vec![
-            r(tr!("Профили", "Profiles"), "\u{E8FD}", Action::Profiles),
+            r(
+                tr!("Редактировать профили", "Edit profiles"),
+                "\u{E8FD}",
+                Action::Profiles,
+            ),
             r(
                 tr!("Панель запуска", "Launch panel"),
                 "\u{E768}",
@@ -500,7 +504,7 @@ unsafe fn open_submenu(trigger: HWND) {
     let inset = px(6, dpi);
     let row_height = px(28, dpi);
     let gap = px(2, dpi);
-    let height = 2 * inset + row_height * rows.len() as i32;
+    let height = 2 * inset + row_height * rows.len() as i32 + px(22, dpi);
     let work = monitor.rcWork;
     let x = if menu.right + gap + width <= work.right {
         menu.right + gap
@@ -899,10 +903,16 @@ unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keybo
     let width = if grid {
         u(296).min(work_width)
     } else {
-        u(if menu { 220 } else { 296 })
+        u(if menu { 246 } else { 296 })
     };
     let inset = u(if menu { 6 } else { 9 });
-    let head = if menu { inset } else { u(34) };
+    let head = if matches!(page, Page::Placement | Page::Layout) {
+        u(28)
+    } else if menu {
+        inset
+    } else {
+        u(34)
+    };
     let row_height = u(if menu {
         28
     } else if grid {
@@ -1369,7 +1379,23 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                         };
                         fill(dc, &line, f.colors.border);
                     }
-                    if !menu {
+                    if h != f.hwnd || matches!(f.page, Page::Placement | Page::Layout) {
+                        let footer = h != f.hwnd;
+                        let text = tr!("Выбор применяется сразу", "Changes apply immediately");
+                        label(
+                            dc,
+                            text,
+                            RECT {
+                                left: u(12),
+                                right: r.right - u(8),
+                                top: if footer { r.bottom - u(25) } else { u(3) },
+                                bottom: if footer { r.bottom - u(3) } else { u(26) },
+                            },
+                            f.header_font,
+                            f.colors.muted,
+                            DT_LEFT,
+                        );
+                    } else if !menu {
                         r.left = u(18);
                         r.top = u(5);
                         r.bottom = u(32);
