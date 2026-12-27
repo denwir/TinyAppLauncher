@@ -35,6 +35,7 @@ const NEW_PROFILE: usize = 41;
 const THEME_LABEL: usize = 42;
 const PLACE: usize = 43;
 const AUTOSTART_LABEL: usize = 44;
+const STARTUP_REPAIR: usize = 77;
 const PATH: usize = 45;
 const APP_NAME: usize = 46;
 const BROWSE: usize = 47;
@@ -188,6 +189,12 @@ const CONTROLS: &[(usize, &str, Text, u32)] = &[
         LABEL,
     ),
     (STARTUP, "BUTTON", ("Автозапуск", "Start at sign-in"), BTN),
+    (
+        STARTUP_REPAIR,
+        "BUTTON",
+        ("Синхронизировать автозапуск", "Sync startup"),
+        BTN,
+    ),
     (
         PLACE,
         "STATIC",
@@ -681,7 +688,15 @@ impl State {
             pos(LANGUAGE_VALUE, width - 179, 311, 152, 40);
             pos(PROFILE_LAYOUT_LABEL, x, 351, area - 152, 40);
             pos(PROFILE_LAYOUT_VALUE, width - 179, 351, 152, 40);
-            if foot >= 423 {
+            if self.can_repair_startup() {
+                pos(
+                    STARTUP_REPAIR,
+                    x,
+                    394,
+                    area.min(245),
+                    (foot - 394).clamp(24, 34),
+                );
+            } else if foot >= 423 {
                 pos(GENERAL_HINT, x, 398, area, (foot - 398).min(44));
             }
             pos(33, width - 224, height - 48, 86, 34);
@@ -822,6 +837,17 @@ impl State {
         let page = PAGE.get();
         let editable = self.load_error.is_none();
         STARTUP_ON.set(self.draft.startup);
+        self.label(
+            AUTOSTART_LABEL,
+            &format!(
+                "{}\n{}",
+                tr!(
+                    "Запускать AppLauncher при входе",
+                    "Start AppLauncher at sign-in"
+                ),
+                self.startup_status.label()
+            ),
+        );
         CURRENT_PROFILE_ICON.set(p.map_or(ProfileIcon::Default, |p| p.icon));
         let (title, desc, section, hint) = match page {
             Page::General => (
@@ -918,9 +944,9 @@ impl State {
             (
                 STARTUP,
                 if self.draft.startup {
-                    tr!("Автозапуск включён", "Start at sign-in is on")
+                    tr!("Запуск запрошен", "Start at sign-in requested")
                 } else {
-                    tr!("Автозапуск выключен", "Start at sign-in is off")
+                    tr!("Запуск не запрошен", "Start at sign-in not requested")
                 },
             ),
             (
@@ -994,6 +1020,7 @@ impl State {
         ] {
             EnableWindow(self.ctl(id), editable as i32);
         }
+        EnableWindow(self.ctl(STARTUP_REPAIR), self.can_repair_startup() as i32);
         let can_run = p
             .and_then(|draft| saved_profile(&self.config, draft.id))
             .is_some_and(|saved| !saved.apps.is_empty());
@@ -1144,6 +1171,56 @@ impl State {
             self.layout();
         }
     }
+    fn can_repair_startup(&self) -> bool {
+        self.load_error.is_none()
+            && self.config.startup == self.draft.startup
+            && self.startup_status.needs_sync(self.config.startup)
+    }
+
+    pub(super) unsafe fn refresh_startup_status(&mut self) {
+        if PAGE.get() == Page::General {
+            self.startup_status = launch::startup_status();
+            if self.ready {
+                self.update_page();
+            }
+        }
+    }
+
+    unsafe fn prepare_startup(
+        &self,
+        enabled: bool,
+    ) -> Option<Result<launch::StartupPlan, launch::StartupError>> {
+        match launch::plan_startup(enabled) {
+            Ok(plan) if plan.other_copy() => {
+                let question = if enabled {
+                    tr!("Автозапуск настроен для другой копии AppLauncher. Заменить её этой копией?", "Another copy of AppLauncher starts at sign-in. Replace it with this copy?")
+                } else {
+                    tr!("Автозапуск настроен для другой копии AppLauncher. Удалить её запись автозапуска?", "Another copy of AppLauncher starts at sign-in. Remove its startup entry?")
+                };
+                confirm(self.host, question).then(|| Ok(plan.confirm()))
+            }
+            result => Some(result),
+        }
+    }
+
+    unsafe fn repair_startup(&mut self) {
+        if !self.can_repair_startup() {
+            return;
+        }
+        let Some(plan) = self.prepare_startup(self.config.startup) else {
+            return;
+        };
+        let result = plan.and_then(launch::apply_startup);
+        self.refresh_startup_status();
+        self.set_status(match &result {
+            Ok(()) => tr!("Запись автозапуска проверена.", "Startup entry checked."),
+            Err(_) => tr!("Автозапуск не изменён.", "Startup was not changed."),
+        });
+        if let Err(message) = result {
+            error(self.host, &message.to_string());
+        }
+    }
+
     unsafe fn save(&mut self) {
         if self.load_error.is_some() {
             error(self.host,&trf!("Исходные настройки сохранены. Исправьте или переместите файл и перезапустите AppLauncher:\n{}", "The original settings were kept. Fix or move the file and restart AppLauncher:\n{}",self.path.display()));
@@ -1162,32 +1239,19 @@ impl State {
             }
             return;
         }
-        use launch::{StartupChange, StartupError};
         let enabled = self.draft.startup;
         let change = if self.config.startup == enabled {
-            StartupChange::Reconcile
+            None
         } else {
-            match launch::check_startup_change(enabled, StartupChange::Explicit) {
-                Ok(()) => StartupChange::Explicit,
-                Err(StartupError::OtherCopy) => {
-                    let question = if enabled {
-                        tr!("Автозапуск настроен для другой копии AppLauncher. Заменить её этой копией?", "Another copy of AppLauncher starts at sign-in. Replace it with this copy?")
-                    } else {
-                        tr!("Автозапуск настроен для другой копии AppLauncher. Удалить её запись автозапуска?", "Another copy of AppLauncher starts at sign-in. Remove its startup entry?")
-                    };
-                    if !confirm(self.host, question) {
-                        self.draft.startup = self.config.startup;
-                        self.refresh();
-                        self.set_status(tr!(
-                            "Автозапуск не изменён. Остальные правки можно сохранить.",
-                            "Startup settings were kept. You can still save the other changes."
-                        ));
-                        return;
-                    }
-                    StartupChange::Confirmed
-                }
-                Err(message) => {
-                    error(self.host, &message.to_string());
+            match self.prepare_startup(enabled) {
+                Some(plan) => Some(plan),
+                None => {
+                    self.draft.startup = self.config.startup;
+                    self.refresh();
+                    self.set_status(tr!(
+                        "Автозапуск не изменён. Остальные правки можно сохранить.",
+                        "Startup settings were kept. You can still save the other changes."
+                    ));
                     return;
                 }
             }
@@ -1214,8 +1278,9 @@ impl State {
             request_recheck();
         }
         let layout_error = self.persist_profile_layout(self.draft_layout).err();
+        let startup_error = change.and_then(|plan| plan.and_then(launch::apply_startup).err());
+        self.refresh_startup_status();
         self.refresh();
-        let startup_error = launch::startup(enabled, change).err();
         if let Some(message) = &startup_error {
             error(self.host, &message.to_string());
         }
@@ -1290,6 +1355,7 @@ impl State {
             GENERAL if event == 0 => {
                 RENAMING.set(false);
                 PAGE.set(Page::General);
+                self.refresh_startup_status();
                 self.set_status("");
                 self.update_page();
                 self.layout();
@@ -1485,6 +1551,7 @@ impl State {
                 self.refresh_apps(Some(n));
                 SetFocus(self.ctl(APPS));
             }
+            STARTUP_REPAIR => self.repair_startup(),
             STARTUP => {
                 let previous = self.draft.startup;
                 self.draft.startup = !previous;
