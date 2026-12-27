@@ -840,7 +840,8 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
         }
         PLACE | THEME_LABEL | AUTOSTART_LABEL => {
             a.setting_row(id);
-            a.txt(&t, 13, 7, w - 22, 22, 14, true, p.text, ONE);
+            let (title, startup_status) = t.split_once('\n').unwrap_or((&t, ""));
+            a.txt(title, 13, 7, w - 22, 22, 14, true, p.text, ONE);
             let sub = match id {
                 PLACE => tr!(
                     "Только в свободной области основной панели задач.",
@@ -850,10 +851,7 @@ pub(in super::super) unsafe fn draw_item(lp: isize) -> isize {
                     "Высокая контрастность Windows имеет приоритет.",
                     "Windows high contrast takes precedence."
                 ),
-                _ => tr!(
-                    "Появится только значок. Профили сами не запускаются.",
-                    "Only the icon appears. Profiles start when you choose them."
-                ),
+                _ => startup_status,
             };
             a.txt(
                 sub,

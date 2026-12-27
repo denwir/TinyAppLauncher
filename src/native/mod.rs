@@ -190,6 +190,7 @@ struct State {
     draft_layout: ProfileLayout,
     layout_error: Option<String>,
     placement_status: PlacementStatus,
+    startup_status: launch::StartupStatus,
     sel: usize,
     load_error: Option<String>,
     font: HFONT,
@@ -470,13 +471,6 @@ pub fn run() {
         set_language(config.language);
         let _com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         clean_stale_config_temp(path.parent().unwrap_or(Path::new(".")));
-        let startup_error = if load_error.is_none() && path.is_file() {
-            launch::startup(config.startup, launch::StartupChange::Reconcile)
-                .err()
-                .map(|error| error.to_string())
-        } else {
-            None
-        };
         let inst = GetModuleHandleW(null());
         let ic = icon(32);
         let small = icon(20);
@@ -565,6 +559,7 @@ pub fn run() {
             draft_layout: profile_layout,
             layout_error,
             placement_status: PlacementStatus::Unchecked,
+            startup_status: launch::StartupStatus::unknown(),
             config,
             sel,
             load_error,
@@ -573,7 +568,7 @@ pub fn run() {
             editor_maximized,
             fg_hook: fg,
             shell_hook: null_mut(),
-            status: startup_error.unwrap_or_default(),
+            status: String::new(),
             launch_worker: None,
             proof_worker: None,
             exiting: false,
@@ -942,6 +937,7 @@ impl State {
             self.dpi = dpi;
             self.set_font();
         }
+        self.refresh_startup_status();
         self.layout();
         SetForegroundWindow(self.host);
     }
