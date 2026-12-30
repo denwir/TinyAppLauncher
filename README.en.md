@@ -39,7 +39,7 @@ The portable build runs without installation or a Start menu shortcut. Running `
 
 **Diagnosis and recovery (0.3.0 and later).** General settings shows the last taskbar placement result. If the button is hidden, run `AppLauncher.exe --settings`. If the layout picker says “Recover layout…”, you can confirm moving the damaged `profile-layout.json` to a separate backup folder. Your profiles in `config.json` are unchanged. Then choose List or Grid again.
 
-[0.3.0 changes and verification results (Russian)](docs/releases/v0.3.0.md)
+[0.4.0 changes and verification results](docs/releases/v0.4.0.md#english) · [0.3.0 (Russian)](docs/releases/v0.3.0.md)
 
 ## Build from source
 
