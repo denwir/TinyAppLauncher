@@ -5,7 +5,7 @@ The AppLauncher Rust crate is at the repository root. Start with `README.md` for
 ## Code and assets
 
 - `src/lib.rs` contains profile and configuration logic, launch ordering, and startup argument parsing. `src/placement.rs` handles taskbar placement. `src/native/mod.rs` connects the placement logic and application state to Win32 events. The other `native/` modules implement the taskbar surfaces, editor, About window, and Windows launch adapter.
-- Preserve the approved Graphite + Mint design, icon A in `assets/`, and Segoe UI. Use `docs/DESIGN-SYSTEM.md` for component states and `docs/design/` for the source mockups. Hover highlights the badge and shows profiles, left-click runs the main profile, and right-click offers «Профили», «Положение виджета», «О программе», and «Выход».
+- Preserve the approved Graphite + Mint design, icon A in `assets/`, and Segoe UI. Use `docs/DESIGN-SYSTEM.md` for component states and `docs/design/` for the source mockups. Hover highlights the badge and opens a separate profile picker; selecting a profile in that picker launches only that profile after a fresh placement proof. Left-clicking or double-clicking the badge itself does nothing. Right-click offers «Редактировать профили», «Панель запуска», «Положение виджета», «Вид панели профилей», «О программе» и «Выход».
 - Keep taskbar placement event-driven. Hide the badge and discard stale input surfaces when safe placement can no longer be established. Preserve launch order, continue after a failed step, and keep application autostart opt-in. Starting AppLauncher must never start a profile automatically.
 
 ## Build and verification
@@ -17,7 +17,7 @@ The AppLauncher Rust crate is at the repository root. Start with `README.md` for
 - For native manual QA, reuse `target/qa` in the main checkout for a separate portable copy and its isolated configuration. Never reuse the installed app's configuration, overwrite a running executable, or run destructive cleanup automatically. Before reusing QA, verify that no QA process is running. Put explicitly requested archival release packages outside Cargo's build cache.
 - On Windows, check the exact QA executable with icacls. If it has Low integrity, do not claim taskbar acceptance or change Windows integrity policy. Deliver a verified ZIP; the user can extract it as a new file from their normal Explorer session. Reuse the standard Cargo cache and QA package path.
 
-Run these commands from the repository root with stable Rust, Windows x64 MSVC, and the Windows SDK. Check that the release build can find `rc.exe` so it embeds the Explorer icon. The Windows workflow in `.github/workflows/windows-ci.yml` runs the same checks.
+Run these commands from the repository root with stable Rust, Windows x64 MSVC, and the Windows SDK. Check that the release build can find `rc.exe` so it embeds the Explorer icon. The Windows workflow in `.github/workflows/windows-ci.yml` runs the same checks and verifies the embedded Windows 10 supportedOS manifest with `mt.exe`; layered child windows require this compatibility declaration.
 
 ```powershell
 cargo fmt --all -- --check

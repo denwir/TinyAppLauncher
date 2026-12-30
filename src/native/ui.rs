@@ -1262,6 +1262,9 @@ impl State {
         }
         let placement_changed = self.config.widget_placement != self.draft.widget_placement;
         let language_changed = self.config.language != self.draft.language;
+        // A visible picker describes the previous saved profiles. Revoke its
+        // queued row action before making the edited configuration current.
+        surface::close();
         self.config = self.draft.clone();
         if language_changed {
             set_language(self.config.language);
@@ -1271,7 +1274,6 @@ impl State {
                     self.label(id, localize(title));
                 }
             }
-            surface::close();
             about::refresh_language();
         }
         if placement_changed {

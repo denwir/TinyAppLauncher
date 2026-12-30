@@ -34,11 +34,18 @@ pub(super) unsafe fn update(
     let prior = SelectObject(dc, dib);
     let mut updated = false;
     if !prior.is_null() && prior as isize != -1 {
+        // Child badges are already positioned in parent-client coordinates.
+        let dst = POINT { x, y };
+        let dst = if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+            null()
+        } else {
+            &dst
+        };
         updated = draw(dc, bits.cast())
             && UpdateLayeredWindow(
                 hwnd,
                 null_mut(),
-                &POINT { x, y },
+                dst,
                 &SIZE {
                     cx: width,
                     cy: height,
