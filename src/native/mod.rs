@@ -38,12 +38,18 @@ macro_rules! trf {
 
 mod about;
 mod badge;
+mod badge_child;
 mod corners;
 mod editor_placement;
+mod external_reorder;
+mod foreground_visual;
 mod launch;
 mod layered;
+mod native_layout;
 mod profile_icons;
 mod surface;
+mod taskbar_frame;
+use taskbar_frame::{Frame, PanelGeometry};
 mod typography;
 mod ui;
 use crate::placement::Slot;
@@ -79,7 +85,6 @@ const BUTTON: &str = "Denwir.AppLauncher.Action.v1";
 const ACT: u32 = WM_APP + 1;
 const RECHECK: u32 = WM_APP + 2;
 const DONE: u32 = WM_APP + 3;
-const CLICK: u32 = WM_APP + 4;
 const MENU: u32 = WM_APP + 5;
 const HOVER: u32 = WM_APP + 7;
 const SELECT: u32 = WM_APP + 8;
@@ -90,7 +95,8 @@ const PLACEMENT_TIMER: usize = 73;
 const EXIT_TIMER: usize = 75;
 const PROOF_TIMER: usize = 76;
 const RETRY_MESSAGES_TIMER: usize = 77;
-const FOREGROUND_RETRIES: u8 = 3;
+const EXTERNAL_SETTLE_TIMER: usize = 78;
+const FOREGROUND_STAGE_TIMER: usize = 79;
 const SURFACE: &str = "Denwir.AppLauncher.Flyout.v1";
 type Batch = (String, Vec<StepReport>);
 // Only the holder of GATE can publish. Reserve room before starting work so
@@ -121,24 +127,21 @@ fn next_profile_id(saved: &Config, draft: &Config) -> u64 {
     id
 }
 
-struct PendingClick {
+// A selected picker profile is consumed once, after a hidden fresh proof
+// of the same frame and shell generation.
+struct PendingSelection<'a> {
     placement: (u64, Slot),
-    profile: Option<Profile>,
+    frame: Frame,
+    profile: Profile,
+    // Reserve at the real gesture, not after a slow proof. Dropping stale
+    // intent releases the gate; it can never turn a formerly busy click
+    // into a delayed launch.
+    guard: RunGuard<'a>,
 }
 
-impl PendingClick {
-    fn new(placement: (u64, Slot), config: &Config) -> Self {
-        Self {
-            placement,
-            profile: config
-                .primary
-                .and_then(|id| saved_profile(config, id))
-                .cloned(),
-        }
-    }
-
-    fn confirm(self, placement: (u64, Slot)) -> Option<Self> {
-        (self.placement == placement).then_some(self)
+impl<'a> PendingSelection<'a> {
+    fn confirm(self, placement: (u64, Slot), frame: Frame) -> Option<(Profile, RunGuard<'a>)> {
+        (self.placement == placement && self.frame == frame).then_some((self.profile, self.guard))
     }
 }
 
@@ -176,9 +179,10 @@ struct State {
     ready: bool,
     probing: bool,
     needs_probe: bool,
-    foreground_retries: u8,
-    visible: Option<(u64, Slot)>,
-    pending: Option<PendingClick>,
+    retry_attempt: usize,
+    probe_geometry: Option<PanelGeometry>,
+    authorized: Option<(u64, Slot)>,
+    pending: Option<PendingSelection<'static>>,
     host: HWND,
     button: HWND,
     icon16: HICON,
@@ -353,22 +357,6 @@ fn clean_stale_config_temp(dir: &Path) {
         }
     });
 }
-unsafe fn create_badge() -> HWND {
-    CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
-        w(BUTTON).as_ptr(),
-        w("AppLauncher").as_ptr(),
-        WS_POPUP,
-        0,
-        0,
-        1,
-        1,
-        null_mut(),
-        null_mut(),
-        GetModuleHandleW(null()),
-        null(),
-    )
-}
 
 pub fn run() {
     unsafe {
@@ -513,8 +501,8 @@ pub fn run() {
             CloseHandle(mutex);
             return;
         }
-        let btn = create_badge();
-        BUTTON_HANDLE.store(btn as isize, Ordering::Release);
+        // The experiment creates only a real child after the first verified slot.
+        let btn = null_mut();
         SHELL_MSG.set(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()));
         let fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -546,8 +534,9 @@ pub fn run() {
             ready: false,
             probing: false,
             needs_probe: false,
-            foreground_retries: FOREGROUND_RETRIES,
-            visible: None,
+            retry_attempt: 0,
+            probe_geometry: None,
+            authorized: None,
             pending: None,
             host,
             button: btn,
@@ -639,9 +628,7 @@ pub fn run() {
             if !s.font.is_null() {
                 DeleteObject(s.font);
             }
-            if !s.button.is_null() {
-                DestroyWindow(s.button);
-            }
+            s.retire_badge();
             DestroyWindow(s.host);
             DestroyIcon(s.icon16);
             DestroyIcon(s.icon32);
@@ -653,6 +640,12 @@ pub fn run() {
     }
 }
 thread_local! {
+    static LAST_FRAME: Cell<Option<Frame>> = const { Cell::new(None) };
+    static LAST_NATIVE_LAYOUT: RefCell<Option<NativeLayoutProof>> = const { RefCell::new(None) };
+    static NATIVE_VISUAL_CHECK: Cell<bool> = const { Cell::new(false) };
+    static SHELL_PID: Cell<u32> = const { Cell::new(0) };
+    static LAST_FOREGROUND: Cell<isize> = const { Cell::new(0) };
+    static LAST_SHELL_FOCUS: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
     static TASKBAR_CHILDREN: RefCell<HashMap<isize, Option<Rect>>> = RefCell::new(HashMap::new());
     static PANEL_OVERLAYS: RefCell<HashMap<isize, PanelOverlay>> = RefCell::new(HashMap::new());
 }
@@ -661,6 +654,200 @@ struct PanelOverlay {
     bounds: Rect,
     blocks_placement: bool,
 }
+// A full published proof can recognize a duplicate *native* parent order
+// notification, never an accessibility/client-tree mutation.
+struct NativeLayoutProof {
+    generation: u64,
+    frame: Frame,
+    foreground: isize,
+    foreground_pid: u32,
+    layout: native_layout::Snapshot,
+}
+
+fn clear_native_layout() {
+    foreground_visual::clear_context_focus();
+    LAST_NATIVE_LAYOUT.with(|cache| *cache.borrow_mut() = None);
+}
+
+unsafe fn remember_native_layout(generation: u64, frame: Frame, badge: HWND) {
+    let foreground = GetForegroundWindow();
+    let foreground_pid = crate::placement::pid(foreground);
+    let captured = native_layout::capture(frame.geometry.shell as HWND, badge)
+        .filter(|_| {
+            !foreground.is_null()
+                && foreground_pid != 0
+                && foreground == GetForegroundWindow()
+                && frame.matches(PanelGeometry::current())
+                && generation == EPOCH.load(Ordering::Acquire)
+                && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                && LAST_FRAME.get() == Some(frame)
+        })
+        .map(|layout| NativeLayoutProof {
+            generation,
+            frame,
+            foreground: foreground as isize,
+            foreground_pid,
+            layout,
+        });
+    let receipt_fg = captured
+        .as_ref()
+        .map_or(null_mut(), |p| p.foreground as HWND);
+    LAST_NATIVE_LAYOUT.with(|cache| *cache.borrow_mut() = captured);
+    foreground_visual::remember_receipt(frame.geometry.shell as HWND, receipt_fg);
+}
+
+unsafe fn same_native_layout(generation: u64, frame: Frame, badge: HWND, fg: HWND) -> bool {
+    let Some(actual) = native_layout::capture(frame.geometry.shell as HWND, badge) else {
+        return false;
+    };
+    if GetForegroundWindow() != fg {
+        return false;
+    }
+    let foreground_pid = crate::placement::pid(fg);
+    LAST_NATIVE_LAYOUT.with(|cache| {
+        cache.borrow().as_ref().is_some_and(|prior| {
+            prior.generation == generation
+                && prior.frame == frame
+                && prior.foreground == fg as isize
+                && prior.foreground_pid == foreground_pid
+                && prior.layout == actual
+        })
+    })
+}
+
+unsafe fn native_visual_geometry_current(generation: u64, frame: Frame, badge: HWND) -> bool {
+    let shell = frame.geometry.shell as HWND;
+    !DIRTY_GEOMETRY.load(Ordering::Acquire)
+        && EPOCH.load(Ordering::Acquire) == generation
+        && LAST_FRAME.get() == Some(frame)
+        && BUTTON_HANDLE.load(Ordering::Acquire) == badge as isize
+        && IsWindowVisible(badge) != 0
+        && badge_child::matches(badge, shell, frame.slot, frame.geometry.dpi)
+        && frame.matches(PanelGeometry::current())
+        && crate::placement::panel_overlays(shell, frame.geometry.panel).is_some_and(|windows| {
+            windows.iter().all(|(other, bounds)| {
+                *other == badge as isize || !bounds.intersects(frame.protected())
+            })
+        })
+}
+
+unsafe fn native_visual_geometry_live(
+    generation: u64,
+    frame: Frame,
+    badge: HWND,
+    fg: HWND,
+) -> bool {
+    native_visual_geometry_current(generation, frame, badge)
+        && !fg.is_null()
+        && fg == GetForegroundWindow()
+}
+unsafe fn native_visual_live(generation: u64, frame: Frame, badge: HWND, fg: HWND) -> bool {
+    native_visual_geometry_live(generation, frame, badge, fg)
+        && !crate::placement::foreground_blocks_taskbar(fg, frame.geometry.shell as HWND)
+}
+
+unsafe fn visual_mouse_mode(badge: HWND, passive: bool) -> bool {
+    BUTTON_HANDLE.load(Ordering::Acquire) == badge as isize
+        && badge_child::local(badge)
+        && taskbar_frame::pass_mouse(badge, passive)
+        && SetWindowPos(
+            badge,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) != 0
+}
+
+unsafe fn hide_uncertain_visual(badge: HWND) {
+    if BUTTON_HANDLE.load(Ordering::Acquire) == badge as isize && badge_child::local(badge) {
+        // Do not restore an uncertain input surface before it is hidden.
+        SetWindowPos(
+            badge,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if IsWindowVisible(badge) == 0 {
+            visual_mouse_mode(badge, false);
+        }
+    }
+}
+
+unsafe fn unchanged_parent_order(shell: HWND) -> bool {
+    // All input belongs to the GUI thread. Reentrant actions are rejected while
+    // we have the exact own child temporarily in pass-through mode.
+    if NATIVE_VISUAL_CHECK.replace(true) {
+        return false;
+    }
+    let unchanged = (|| {
+        let Some(frame) = LAST_FRAME.get() else {
+            return false;
+        };
+        let generation = EPOCH.load(Ordering::Acquire);
+        let badge = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
+        let fg = GetForegroundWindow();
+        let idle = STATE.with(|state| {
+            state.try_borrow().is_ok_and(|state| {
+                state.as_ref().is_some_and(|state| {
+                    !state.probing
+                        && !state.exiting
+                        && state.pending.is_none()
+                        && state.authorized == Some((generation, frame.slot))
+                        && state.button == badge
+                })
+            })
+        });
+        let mut cursor = POINT::default();
+        if !idle
+            || !surface::idle()
+            || ARM.get()
+            || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+            || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+            || GetCursorPos(&mut cursor) == 0
+            || WindowFromPoint(cursor) == badge
+            || frame.geometry.shell != shell as isize
+            || GetWindowLongPtrW(badge, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0
+            || !native_visual_live(generation, frame, badge, fg)
+            || !native_layout::badge_hits(badge, frame.slot)
+            || !same_native_layout(generation, frame, badge, fg)
+        {
+            return false;
+        }
+        // Unlike a hit on our own opaque pixels, pass-through independently
+        // exposes every sampled Explorer backing point. If it cannot be
+        // proved exactly, the caller hides and runs the normal full UIA worker.
+        let passive = visual_mouse_mode(badge, true)
+            && native_visual_live(generation, frame, badge, fg)
+            && crate::placement::explorer_backing(shell, frame.protected()) == Some(frame.backing)
+            && same_native_layout(generation, frame, badge, fg);
+        if !passive {
+            hide_uncertain_visual(badge);
+            return false;
+        }
+        if !visual_mouse_mode(badge, false)
+            || !native_visual_live(generation, frame, badge, fg)
+            || !native_layout::badge_hits(badge, frame.slot)
+            || !same_native_layout(generation, frame, badge, fg)
+            || !frame.matches(PanelGeometry::current())
+            || GetForegroundWindow() != fg
+            || EPOCH.load(Ordering::Acquire) != generation
+            || DIRTY_GEOMETRY.load(Ordering::Acquire)
+        {
+            hide_uncertain_visual(badge);
+            return false;
+        }
+        true
+    })();
+    NATIVE_VISUAL_CHECK.set(false);
+    unchanged
+}
+
 unsafe extern "system" fn remember_taskbar_child(hwnd: HWND, _: LPARAM) -> windows_sys::core::BOOL {
     let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
     if !crate::placement::foreign_taskbar_child(hwnd, shell) {
@@ -677,28 +864,120 @@ unsafe extern "system" fn win_event(
     event: u32,
     hwnd: HWND,
     obj: i32,
-    _: i32,
-    _: u32,
+    child: i32,
+    source_thread: u32,
     _: u32,
 ) {
     let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
-    if shell.is_null() {
-        // With no shell attached the badge is already hidden. TaskbarCreated
-        // reconnects it, including after an Explorer restart.
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let live = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+        if live != shell || crate::placement::pid(live) != SHELL_PID.get() {
+            // A missed or delayed TaskbarCreated is recoverable on a real
+            // foreground transition, even after we exhausted startup retries.
+            if !DIRTY_GEOMETRY.load(Ordering::Acquire) {
+                request_recheck();
+            }
+            return;
+        }
+    }
+    if shell.is_null() || IsWindow(shell) == 0 {
+        if LAST_FRAME.get().is_some() || (!shell.is_null() && hwnd == shell) {
+            // The old shell was destroyed. Never retain its image and start
+            // the same bounded reconnect used for TaskbarCreated.
+            request_recheck();
+        }
         return;
     }
+    let external_hint = event == EVENT_OBJECT_REORDER
+        && hwnd == shell
+        && obj == OBJID_CLIENT
+        && child == CHILDID_SELF as i32;
+    if external_reorder::settling() && !external_hint {
+        // A settle is not a general debounce. Other real taskbar mutations or
+        // a different foreground invalidate immediately; only exact matching
+        // external CLIENT hints may coalesce through the narrow gate below.
+        let taskbar_event = matches!(
+            event,
+            EVENT_OBJECT_FOCUS
+                | EVENT_OBJECT_CREATE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_REORDER
+                | EVENT_OBJECT_LOCATIONCHANGE
+        ) && (hwnd == shell
+            || hwnd == TRAY_HWND.load(Ordering::Acquire) as HWND
+            || (!hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) == shell));
+        if taskbar_event
+            || (event == EVENT_SYSTEM_FOREGROUND && external_reorder::foreground_changed())
+        {
+            request_recheck();
+            return;
+        }
+    }
     if event == EVENT_SYSTEM_FOREGROUND {
-        let covering = crate::placement::foreground_blocks_taskbar(hwnd, shell);
+        // Out-of-context WinEvents can describe a window that already lost focus.
+        let foreground = GetForegroundWindow();
+        let changed = LAST_FOREGROUND.replace(foreground as isize) != foreground as isize;
+        if changed {
+            LAST_SHELL_FOCUS.set(None);
+        }
+        let covering = crate::placement::foreground_blocks_taskbar(foreground, shell);
+        let previous_covering = FOREGROUND_COVERS_PANEL.load(Ordering::Acquire);
+        // A genuine focus change requires either current visual-native
+        // evidence or the ordinary invalidation. Do not retain a stale
+        // foreground receipt (the next external CLIENT would hide it).
+        if (changed || foreground_visual::active())
+            && !previous_covering
+            && LAST_FRAME.get().is_some()
+        {
+            if foreground_visual::handle(shell, foreground, hwnd) {
+                FOREGROUND_COVERS_PANEL.store(false, Ordering::Release);
+            } else {
+                FOREGROUND_COVERS_PANEL.store(covering, Ordering::Release);
+                request_recheck();
+            }
+            return;
+        }
         let previous = FOREGROUND_COVERS_PANEL.swap(covering, Ordering::AcqRel);
-        if !covering && !previous {
-            // Focus can raise Explorer over a separate topmost popup without
-            // changing taskbar layout. Keep the current placement proof.
-            post_restore_badge_order();
+        if !taskbar_frame::foreground_requires_proof(
+            covering,
+            previous,
+            changed,
+            LAST_FRAME.get().is_some(),
+        ) {
+            // Focus can restack Explorer without changing layout. For a valid
+            // picture only, try the guarded visual repair instead of UIA.
+            if !covering {
+                post_restore_badge_order();
+            }
             return;
         }
     } else {
         if event == EVENT_OBJECT_FOCUS && GetAncestor(hwnd, GA_ROOT) == shell {
-            post_restore_badge_order();
+            if obj == OBJID_CLIENT || child != 0 {
+                if foreground_visual::active() {
+                    request_recheck();
+                    return;
+                }
+                if !foreground_visual::retain_context_focus(shell, hwnd, obj, child, source_thread)
+                {
+                    clear_native_layout();
+                }
+            } else {
+                foreground_visual::clear_context_focus();
+            }
+            let focus = (hwnd as isize, obj, child);
+            if LAST_SHELL_FOCUS.replace(Some(focus)) != Some(focus)
+                && LAST_FRAME.get().is_none()
+                && !crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), shell)
+            {
+                // RESTORE cannot recover an absent frame. A real new shell
+                // focus can recover a failed proof even when geometry is unchanged.
+                request_recheck();
+            } else {
+                post_restore_badge_order();
+            }
             return;
         }
         if hwnd.is_null()
@@ -719,10 +998,74 @@ unsafe extern "system" fn win_event(
             post_restore_badge_order();
             return;
         }
+        // The approved visual-only compatibility exception is scoped to an
+        // independently identified external GUI thread and the exact native
+        // Shell parent-client reorder. All other semantic events fail closed.
+        if external_hint {
+            let retained = if foreground_visual::active() {
+                foreground_visual::coalesce_source(shell, source_thread)
+            } else {
+                external_reorder::unchanged_external_client(shell, source_thread)
+            };
+            if !retained {
+                request_recheck();
+            }
+            return;
+        }
         let tray = TRAY_HWND.load(Ordering::Acquire) as HWND;
-        // An owned popup is not a taskbar descendant. GA_ROOT (not GA_ROOTOWNER)
-        // deliberately excludes Explorer tooltips and unrelated Explorer windows.
+        // The ordinary native parent duplicate proof applies only to WINDOW/SELF.
+        if native_layout::parent_reorder(event, obj, child, hwnd, shell) {
+            if foreground_visual::active() {
+                if !foreground_visual::coalesce_parent_order(shell) {
+                    request_recheck();
+                }
+                return;
+            }
+            if unchanged_parent_order(shell) {
+                return;
+            }
+        }
+        if (obj == OBJID_CLIENT || child != 0)
+            && (hwnd == shell || hwnd == tray || GetAncestor(hwnd, GA_ROOT) == shell)
+        {
+            if foreground_visual::active() {
+                request_recheck();
+                return;
+            }
+            clear_native_layout();
+        }
+        // An identical native window-location notification does not change the
+        // verified candidate. Client/child events can describe different UIA content.
+        if event == EVENT_OBJECT_LOCATIONCHANGE
+            && obj == OBJID_WINDOW
+            && child == 0
+            && (hwnd == shell || hwnd == tray)
+        {
+            if let Some(frame) = LAST_FRAME
+                .get()
+                .filter(|f| f.matches(PanelGeometry::current()))
+            {
+                let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
+                let (x, y, w, h) = frame.slot;
+                let missing = IsWindowVisible(button) == 0
+                    || !badge_child::matches(button, shell, frame.slot, frame.geometry.dpi)
+                    || WindowFromPoint(POINT {
+                        x: x + w / 2,
+                        y: y + h / 2,
+                    }) != button;
+                if missing {
+                    request_recheck();
+                }
+                return;
+            }
+        }
+        // GA_ROOT (not GA_ROOTOWNER) deliberately excludes Explorer tooltips
+        // and unrelated Explorer windows. Foreign children remain obstructions.
         let root = GetAncestor(hwnd, GA_ROOT);
+        if foreground_visual::active() && (hwnd == shell || hwnd == tray || root == shell) {
+            request_recheck();
+            return;
+        }
         let taskbar_change = TASKBAR_CHILDREN.with(|children| {
             let mut children = children.borrow_mut();
             if root == shell
@@ -741,6 +1084,7 @@ unsafe extern "system" fn win_event(
                 // badge cannot invalidate the proven hit area.
                 let unchanged = event == EVENT_OBJECT_LOCATIONCHANGE
                     && obj == OBJID_WINDOW
+                    && child == 0
                     && current.is_some()
                     && current == previous;
                 Some(
@@ -823,6 +1167,9 @@ unsafe fn overlay_changed(event: u32, hwnd: HWND, shell: HWND) -> bool {
 }
 
 unsafe fn overlay_touches_badge(bounds: Rect) -> bool {
+    if let Some(frame) = LAST_FRAME.get() {
+        return frame.protected().intersects(bounds);
+    }
     let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
     let mut r = RECT::default();
     if IsWindowVisible(button) == 0 || GetWindowRect(button, &mut r) == 0 {
@@ -838,32 +1185,44 @@ unsafe fn overlay_touches_badge(bounds: Rect) -> bool {
 }
 
 unsafe fn request_recheck() {
+    foreground_visual::cancel();
+    external_reorder::cancel();
     EPOCH.fetch_add(1, Ordering::AcqRel);
+    let posted = DIRTY_GEOMETRY.swap(true, Ordering::AcqRel);
+    LAST_FRAME.set(None);
+    clear_native_layout();
+    let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
+    if badge_child::local(button) && IsWindowVisible(button) != 0 {
+        ShowWindow(button, SW_HIDE);
+    }
     let h = MAIN.load(Ordering::Acquire) as HWND;
-    if !h.is_null()
-        && !DIRTY_GEOMETRY.swap(true, Ordering::AcqRel)
-        && PostMessageW(h, RECHECK, 0, 0) == 0
-    {
-        let button = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
-        if !button.is_null() {
-            ShowWindow(button, SW_HIDE);
-        }
+    if !h.is_null() && !posted && PostMessageW(h, RECHECK, 0, 0) == 0 {
         DEFER.set(DEFER.get() | (1 << 2));
         SetTimer(h, RETRY_MESSAGES_TIMER, 50, None);
     }
 }
 impl State {
     unsafe fn connect_shell(&mut self) {
+        foreground_visual::cancel();
+        external_reorder::cancel();
+        // A late TaskbarCreated can be preceded by a rebind from place().
+        // An old menu or queued command is not transferable to a new Explorer.
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+        surface::close();
+        self.authorized = None;
+        self.pending = None;
+        LAST_FRAME.set(None);
+        clear_native_layout();
         if !self.shell_hook.is_null() {
             UnhookWinEvent(self.shell_hook);
             self.shell_hook = null_mut()
         }
         let h = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
-        if IsWindow(self.button) == 0 {
-            self.button = create_badge();
-            BUTTON_HANDLE.store(self.button as isize, Ordering::Release);
-        }
+        // Never reparent the old HWND. A new taskbar needs a fresh proof and
+        // a new child window. Destroy only this process's own badge.
+        self.retire_badge();
         SHELL_HWND.store(h as isize, Ordering::Release);
+        SHELL_PID.set(crate::placement::pid(h));
         TASKBAR_CHILDREN.with(|children| children.borrow_mut().clear());
         PANEL_OVERLAYS.with(|overlays| {
             let windows = crate::placement::window_bounds(h)
@@ -892,8 +1251,11 @@ impl State {
             return;
         }
         EnumChildWindows(h, Some(remember_taskbar_child), 0);
+        let foreground = GetForegroundWindow();
+        LAST_FOREGROUND.set(foreground as isize);
+        LAST_SHELL_FOCUS.set(None);
         FOREGROUND_COVERS_PANEL.store(
-            crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), h),
+            crate::placement::foreground_blocks_taskbar(foreground, h),
             Ordering::Release,
         );
         self.shell_hook = SetWinEventHook(
@@ -946,25 +1308,63 @@ impl State {
             self.editor_maximized = maximized;
         }
     }
+    unsafe fn retry_transient(&mut self, reason: &str) {
+        if !self.needs_probe {
+            if let Some(ms) = taskbar_frame::retry_delay(reason, self.retry_attempt) {
+                self.retry_attempt += 1;
+                if SetTimer(self.host, PLACEMENT_TIMER, ms, None) == 0 {
+                    self.set_placement_status(PlacementStatus::Failed);
+                }
+            }
+        }
+    }
     unsafe fn place(&mut self) {
-        if self.exiting
-            || self.button.is_null()
-            || self.fg_hook.is_null()
-            || self.shell_hook.is_null()
-            || SHELL_MSG.get() == 0
-        {
+        if external_reorder::settling() || foreground_visual::active() {
+            request_recheck();
+            return;
+        }
+        if self.exiting || self.fg_hook.is_null() || SHELL_MSG.get() == 0 {
+            self.pending = None;
             return;
         }
         if self.probing {
             self.needs_probe = true;
             return;
         }
+        self.needs_probe = false;
+        if self.authorized.take().is_some() {
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+            self.pending = None;
+            surface::begin_recheck();
+        }
+        // Explorer can broadcast TaskbarCreated before its HWND/tray/provider is usable.
+        let live = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+        if live as isize != SHELL_HWND.load(Ordering::Acquire)
+            || crate::placement::pid(live) != SHELL_PID.get()
+            || self.shell_hook.is_null()
+        {
+            self.connect_shell();
+        }
+        // Even a transparent layered window can be reported by UI Automation.
+        // Never ask a worker to prove a slot through our own visible pixels.
+        if badge_child::local(self.button) {
+            ShowWindow(self.button, SW_HIDE);
+            if IsWindowVisible(self.button) != 0 {
+                self.retire_badge();
+            }
+        }
+        if live.is_null() || self.shell_hook.is_null() {
+            self.pending = None;
+            self.retry_transient("shell");
+            return;
+        }
         if SetTimer(self.host, PROOF_TIMER, 100, None) == 0 {
+            self.pending = None;
             self.set_placement_status(PlacementStatus::Failed);
             return;
         }
         self.probing = true;
-        self.needs_probe = false;
+        self.probe_geometry = PanelGeometry::current();
         let host = self.host as isize;
         let generation = EPOCH.load(Ordering::Acquire);
         let placement = self.config.widget_placement;
@@ -979,11 +1379,42 @@ impl State {
             }) {
             Ok(worker) => self.proof_worker = Some(worker),
             Err(_) => {
+                self.pending = None;
                 self.set_placement_status(PlacementStatus::Failed);
                 self.probing = false;
                 KillTimer(self.host, PROOF_TIMER);
             }
         }
+    }
+    unsafe fn retire_badge(&mut self) {
+        BUTTON_HANDLE.store(0, Ordering::Release);
+        let old = std::mem::replace(&mut self.button, null_mut());
+        if badge_child::local(old) {
+            ShowWindow(old, SW_HIDE);
+            DestroyWindow(old);
+        }
+    }
+
+    unsafe fn prepare_child(&mut self, frame: Frame) -> bool {
+        let shell = frame.geometry.shell as HWND;
+        if !frame.matches(PanelGeometry::current()) {
+            return false;
+        }
+        if !badge_child::attached(self.button, shell, frame.geometry.dpi) {
+            self.retire_badge();
+            // No queued command transfers to a different badge HWND.
+            self.pending = None;
+            surface::close();
+            self.button = badge_child::create(shell);
+            if !badge_child::attached(self.button, shell, frame.geometry.dpi) {
+                self.retire_badge();
+                return false;
+            }
+            BUTTON_HANDLE.store(self.button as isize, Ordering::Release);
+        }
+        badge_child::position(self.button, shell, frame.slot, frame.geometry.dpi)
+            && frame.matches(PanelGeometry::current())
+            && crate::placement::explorer_backing(shell, frame.protected()) == Some(frame.backing)
     }
     unsafe fn accept_proof(&mut self) {
         let value = PROOF.lock().ok().and_then(|mut p| p.take());
@@ -993,137 +1424,226 @@ impl State {
         KillTimer(self.host, PROOF_TIMER);
         self.probing = false;
         if !DIRTY_GEOMETRY.load(Ordering::Acquire) && EPOCH.load(Ordering::Acquire) == generation {
-            match slot {
-                Ok(((x, y, w, h), dpi)) => {
-                    let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
-                    if IsWindow(shell) != 0 && GetWindow(self.button, GW_OWNER) != shell {
-                        // This stays a top-level window. Ownership keeps it above
-                        // Explorer while Explorer activates its taskbar.
-                        SetWindowLongPtrW(self.button, GWLP_HWNDPARENT, shell as isize);
-                    }
-                    if badge::pixels(self.button, (x, y, w, h), dpi, false)
+            let result = slot.and_then(|(slot, dpi)| {
+                self.probe_geometry
+                    .take()
+                    .filter(|g| {
+                        g.dpi == dpi
+                            && g.shell == SHELL_HWND.load(Ordering::Acquire)
+                            && Some(*g) == PanelGeometry::current()
+                    })
+                    .and_then(|geometry| {
+                        let backing = crate::placement::explorer_backing(
+                            geometry.shell as HWND,
+                            Frame::footprint(slot, dpi),
+                        )?;
+                        Some(Frame {
+                            geometry,
+                            slot,
+                            backing,
+                        })
+                    })
+                    .ok_or_else(|| "changed".to_owned())
+            });
+            match result {
+                Ok(frame) => {
+                    let (x, y, w, h) = frame.slot;
+                    let shell = frame.geometry.shell as HWND;
+                    LAST_FRAME.set(None);
+                    clear_native_layout();
+                    if self.prepare_child(frame)
+                        && EPOCH.load(Ordering::Acquire) == generation
+                        && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                        && taskbar_frame::pass_mouse(self.button, false)
+                        && badge::pixels(self.button, frame.slot, frame.geometry.dpi, false)
+                        && badge_child::matches(self.button, shell, frame.slot, frame.geometry.dpi)
+                        && !crate::placement::foreground_blocks_taskbar(
+                            GetForegroundWindow(),
+                            shell,
+                        )
+                        && crate::placement::panel_overlays(shell, frame.geometry.panel)
+                            .is_some_and(|windows| {
+                                windows.iter().all(|(other, bounds)| {
+                                    *other == self.button as isize
+                                        || !bounds.intersects(frame.protected())
+                                })
+                            })
                         && SetWindowPos(
                             self.button,
-                            HWND_TOPMOST,
-                            x,
-                            y,
-                            w,
-                            h,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            HWND_TOP,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOACTIVATE
+                                | SWP_SHOWWINDOW
+                                | SWP_FRAMECHANGED,
                         ) != 0
+                        && IsWindowVisible(self.button) != 0
+                        && badge_child::matches(self.button, shell, frame.slot, frame.geometry.dpi)
+                        && WindowFromPoint(POINT {
+                            x: x + w / 2,
+                            y: y + h / 2,
+                        }) == self.button
+                        && frame.matches(PanelGeometry::current())
+                        && !crate::placement::foreground_blocks_taskbar(
+                            GetForegroundWindow(),
+                            shell,
+                        )
+                        && EPOCH.load(Ordering::Acquire) == generation
+                        && !DIRTY_GEOMETRY.load(Ordering::Acquire)
                     {
                         let placement = (generation, (x, y, w, h));
+                        LAST_FRAME.set(Some(frame));
+                        FOREGROUND_COVERS_PANEL.store(false, Ordering::Release);
                         self.set_placement_status(PlacementStatus::Ready);
-                        self.visible = Some(placement);
-                        surface::finish_recheck(self.visible);
-                        if let Some(click) = self
+                        self.authorized = Some(placement);
+                        self.retry_attempt = 0;
+                        remember_native_layout(generation, frame, self.button);
+                        surface::finish_recheck(self.authorized);
+                        if let Some((profile, guard)) = self
                             .pending
                             .take()
-                            .and_then(|click| click.confirm(placement))
+                            .filter(|_| {
+                                !crate::placement::foreground_blocks_taskbar(
+                                    GetForegroundWindow(),
+                                    shell,
+                                ) && EPOCH.load(Ordering::Acquire) == generation
+                                    && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                            })
+                            .and_then(|selection| selection.confirm(placement, frame))
                         {
-                            if let Some(profile) = click.profile {
-                                self.dispatch(profile);
-                            } else {
-                                self.open();
-                            }
+                            self.dispatch_admitted(profile, guard);
                         } else if badge_under_cursor(self.button) {
                             // A recheck can restore the badge under a stationary
                             // pointer after Windows canceled the old mouse tracking.
                             PostMessageW(self.button, WM_MOUSEMOVE, 0, 0);
                         }
                     } else {
+                        LAST_FRAME.set(None);
+                        clear_native_layout();
+                        if badge_child::local(self.button) {
+                            ShowWindow(self.button, SW_HIDE);
+                        }
                         self.set_placement_status(PlacementStatus::Failed);
                         self.pending = None;
                         surface::finish_recheck(None);
+                        // A valid scan can be followed by failed HWND publication
+                        // while Explorer changes focus/Z-order. Retry only within
+                        // the same bounded recovery budget, never grant stale input.
+                        if EPOCH.load(Ordering::Acquire) == generation
+                            && !DIRTY_GEOMETRY.load(Ordering::Acquire)
+                        {
+                            self.retry_transient("changed");
+                        }
                     }
                 }
                 Err(reason) => {
+                    LAST_FRAME.set(None);
+                    clear_native_layout();
                     self.set_placement_status(PlacementStatus::hidden(&reason));
                     self.pending = None;
                     surface::finish_recheck(None);
-                    // Focus may briefly be unset when the popup releases it.
-                    // Retry a bounded number of times without exposing an unproven slot.
-                    if reason == crate::placement::FOREGROUND_TRANSITION
-                        && self.foreground_retries > 0
-                        && !self.needs_probe
-                    {
-                        self.foreground_retries -= 1;
-                        SetTimer(self.host, PLACEMENT_TIMER, 125, None);
+                    let live_nonblocking = reason == "foreground"
+                        && PanelGeometry::current().is_some_and(|geometry| {
+                            !crate::placement::foreground_blocks_taskbar(
+                                GetForegroundWindow(),
+                                geometry.shell as HWND,
+                            )
+                        });
+                    let (retry_reason, proven_block) =
+                        taskbar_frame::proof_rejection_recovery(&reason, live_nonblocking);
+                    if proven_block {
+                        FOREGROUND_COVERS_PANEL.store(true, Ordering::Release);
                     }
+                    self.retry_transient(retry_reason);
                 }
             }
+        } else {
+            self.pending = None;
         }
         if self.needs_probe {
             self.place()
         }
     }
-    unsafe fn clicked(&mut self) {
-        let Some((g, slot)) = self.visible else {
+    unsafe fn select_profile(&mut self, id: u64, guard: Option<RunGuard<'static>>) {
+        let (Some(placement), Some(frame), Some(profile)) = (
+            self.authorized,
+            LAST_FRAME.get(),
+            saved_profile(&self.config, id).cloned(),
+        ) else {
             return;
         };
-        if DIRTY_GEOMETRY.load(Ordering::Acquire)
-            || EPOCH.load(Ordering::Acquire) != g
-            || !badge_under_cursor(self.button)
+        if self.probing
+            || self.pending.is_some()
+            || placement != (EPOCH.load(Ordering::Acquire), frame.slot)
+            || !badge_anchor_current(self.button)
         {
             return;
         }
-        self.visible = None;
-        self.pending = Some(PendingClick::new((g, slot), &self.config));
-        ShowWindow(self.button, SW_HIDE);
+        // The real row gesture already attempted the shared gate. Never turn
+        // a rejected busy gesture into a later launch after posting/proof.
+        let Some(guard) = self.admit_held(guard) else {
+            return;
+        };
+        if EPOCH.load(Ordering::Acquire) != placement.0 || !badge_anchor_current(self.button) {
+            return;
+        }
+        // The picker already consumed its verified gesture. Its row is not a
+        // new source of input while the independently bounded proof runs.
+        self.authorized = None;
+        self.pending = Some(PendingSelection {
+            placement,
+            frame,
+            profile,
+            guard,
+        });
         self.place();
     }
-    unsafe fn restore_badge_order(&self) {
-        let Some((generation, (x, y, width, height))) = self.visible else {
+    unsafe fn restore_badge_order(&mut self) {
+        if external_reorder::settling() || foreground_visual::active() {
+            return;
+        }
+        if DIRTY_GEOMETRY.load(Ordering::Acquire) || self.probing {
+            return;
+        }
+        let Some((generation, (x, y, width, height))) = self.authorized else {
+            // A real shell notification can arrive once earlier attempts
+            // have failed. Use the existing finite retry budget; never poll
+            // a blocked slot or a placement already busy with a selection.
+            if self.pending.is_none()
+                && PanelGeometry::current().is_some_and(|geometry| {
+                    !crate::placement::foreground_blocks_taskbar(
+                        GetForegroundWindow(),
+                        geometry.shell as HWND,
+                    )
+                })
+            {
+                self.retry_transient("changed");
+            }
             return;
         };
-        if generation != EPOCH.load(Ordering::Acquire)
-            || DIRTY_GEOMETRY.load(Ordering::Acquire)
-            || IsWindowVisible(self.button) == 0
-        {
-            return;
-        }
-        let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
-        let hit = WindowFromPoint(POINT {
-            x: x + width / 2,
-            y: y + height / 2,
-        });
-        if hit.is_null()
-            || hit == self.button
-            || IsWindowVisible(shell) == 0
-            || crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), shell)
-        {
-            return;
-        }
-        if GetAncestor(hit, GA_ROOT) != shell || crate::placement::foreign_taskbar_child(hit, shell)
-        {
+        let Some(frame) = LAST_FRAME.get() else {
             request_recheck();
             return;
-        }
-        let pad = crate::placement::slot_padding(GetDpiForWindow(self.button).max(72) as i32);
-        let protected = Rect {
-            left: x - pad,
-            top: y,
-            right: x + width + pad,
-            bottom: y + height,
         };
-        let Some(panel) = crate::placement::window_bounds(shell) else {
-            return;
-        };
-        if !panel.contains(protected)
-            || crate::placement::panel_overlays(shell, panel)
-                .is_none_or(|windows| windows.iter().any(|(_, b)| b.intersects(protected)))
+        let shell = frame.geometry.shell as HWND;
+        if generation != EPOCH.load(Ordering::Acquire)
+            || IsWindowVisible(self.button) == 0
+            || !frame.matches(PanelGeometry::current())
+            || !badge_child::matches(self.button, shell, frame.slot, frame.geometry.dpi)
+            || crate::placement::foreground_blocks_taskbar(GetForegroundWindow(), shell)
+            || WindowFromPoint(POINT {
+                x: x + width / 2,
+                y: y + height / 2,
+            }) != self.button
         {
-            return;
+            // No passive repositioning of a visible, stale child. Hide our
+            // own window and let the existing fresh proof position it.
+            request_recheck();
         }
-        SetWindowPos(
-            self.button,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
     }
     unsafe fn dispatch(&mut self, p: Profile) {
         if self.exiting {
@@ -1137,12 +1657,20 @@ impl State {
             self.open();
             return;
         }
-        let Some(guard) = GATE.try_enter() else {
+        if let Some(guard) = self.reserve_launch() {
+            self.dispatch_admitted(p, guard);
+        }
+    }
+    unsafe fn reserve_launch(&mut self) -> Option<RunGuard<'static>> {
+        self.admit_held(GATE.try_enter())
+    }
+    unsafe fn admit_held(&mut self, guard: Option<RunGuard<'static>>) -> Option<RunGuard<'static>> {
+        let Some(guard) = guard else {
             self.set_status(tr!(
                 "Профиль уже запускается.",
                 "A profile is already launching."
             ));
-            return;
+            return None;
         };
         let Some(guard) = admit_report(&REPORT, guard) else {
             // The UI's deferred-message path retries a failed wake after this call.
@@ -1151,8 +1679,22 @@ impl State {
                 "Ожидается показ итогов. Повторите запуск.",
                 "Waiting to show launch results. Try again."
             ));
-            return;
+            return None;
         };
+        Some(guard)
+    }
+    unsafe fn dispatch_admitted(&mut self, p: Profile, guard: RunGuard<'static>) {
+        if self.exiting {
+            return;
+        }
+        if p.apps.is_empty() {
+            self.set_status(tr!(
+                "Профиль пуст. Добавьте приложение.",
+                "This profile is empty. Add an application."
+            ));
+            self.open();
+            return;
+        }
         let h = self.host as isize;
         self.set_status(&trf!("Запуск: {}", "Launching: {}", p.name));
         let r = std::thread::Builder::new()
@@ -1213,12 +1755,12 @@ impl State {
         ));
     }
     unsafe fn show_surface(&mut self, menu: bool, keyboard: bool) {
-        let Some((generation, (x, y, w, h))) = self.visible else {
+        let Some((generation, (x, y, w, h))) = self.authorized else {
             return;
         };
         if generation != EPOCH.load(Ordering::Acquire)
             || DIRTY_GEOMETRY.load(Ordering::Acquire)
-            || IsWindowVisible(self.button) == 0
+            || !badge_anchor_current(self.button)
         {
             return;
         }
@@ -1228,7 +1770,10 @@ impl State {
                 y: y + h / 2,
             }) == self.button
         } else {
-            badge_under_cursor(self.button)
+            (!menu
+                || (GetAsyncKeyState(VK_RBUTTON as i32) >= 0
+                    && GetAsyncKeyState(VK_LBUTTON as i32) >= 0))
+                && badge_under_cursor(self.button)
         };
         if !hit {
             return;
@@ -1241,7 +1786,17 @@ impl State {
             keyboard,
         );
     }
-    unsafe fn selected(&mut self, action: surface::Action, keyboard: bool) {
+    unsafe fn selected(&mut self, queued: surface::QueuedAction) {
+        let action = queued.action;
+        let keyboard = queued.keyboard;
+        if self
+            .authorized
+            .is_none_or(|(g, _)| g != EPOCH.load(Ordering::Acquire))
+            || DIRTY_GEOMETRY.load(Ordering::Acquire)
+            || !badge_anchor_current(self.button)
+        {
+            return;
+        }
         match action {
             surface::Action::Profiles => {
                 self.open();
@@ -1252,7 +1807,7 @@ impl State {
             | surface::Action::PlacementMenu
             | surface::Action::LayoutMenu
             | surface::Action::Picker => {
-                if self.visible.is_some() && IsWindowVisible(self.button) != 0 {
+                if self.authorized.is_some() && IsWindowVisible(self.button) != 0 {
                     surface::open_menu_page(
                         self.button,
                         &self.config,
@@ -1270,13 +1825,14 @@ impl State {
                 }
             }
             surface::Action::Profile(id) => {
-                self.dispatch_saved(id);
+                self.select_profile(id, queued.guard);
             }
         }
     }
 }
 unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let deferred = if SHELL_MSG.get() != 0 && m == SHELL_MSG.get() {
+    let shell_rebuilt = SHELL_MSG.get() != 0 && m == SHELL_MSG.get();
+    let deferred = if shell_rebuilt {
         Some(0)
     } else {
         match m {
@@ -1292,10 +1848,14 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
     if let Some(i) = deferred {
         if STATE.with(|v| v.try_borrow().is_err()) {
             if i <= 2 {
+                foreground_visual::cancel();
+                external_reorder::cancel();
                 EPOCH.fetch_add(1, Ordering::AcqRel);
                 DIRTY_GEOMETRY.store(true, Ordering::Release);
+                LAST_FRAME.set(None);
+                clear_native_layout();
                 let b = BUTTON_HANDLE.load(Ordering::Acquire) as HWND;
-                if !b.is_null() {
+                if badge_child::local(b) {
                     ShowWindow(b, SW_HIDE);
                 }
                 if m == WM_TIMER {
@@ -1306,19 +1866,13 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             return 0;
         }
     }
-    if SHELL_MSG.get() != 0 && m == SHELL_MSG.get() {
-        surface::close();
-        with(|s| s.connect_shell());
-        PostMessageW(h, RECHECK, 0, 0);
-        return 0;
-    }
     match m {
         ADD_APPLICATION => {
             surface::close();
             ui::add_application(h);
             0
         }
-        CLICK | MENU | HOVER | SELECT if ui::add_app::is_open() => {
+        MENU | HOVER | SELECT if ui::add_app::is_open() => {
             surface::take_action();
             0
         }
@@ -1327,20 +1881,15 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|s| s.open());
             0
         }
-        CLICK => {
-            if wp as u64 == EPOCH.load(Ordering::Acquire) {
-                surface::close();
-                with(|s| s.clicked());
+        MENU | HOVER => {
+            if lp as u64 == EPOCH.load(Ordering::Acquire) {
+                with(|s| s.show_surface(m == MENU, m == MENU && wp != 0));
             }
             0
         }
-        MENU | HOVER => {
-            with(|s| s.show_surface(m == MENU, m == MENU && wp != 0));
-            0
-        }
         SELECT => {
-            if let Some((action, keyboard)) = surface::take_action() {
-                with(|s| s.selected(action, keyboard))
+            if let Some(queued) = surface::take_action() {
+                with(|s| s.selected(queued))
             }
             0
         }
@@ -1361,6 +1910,14 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|_| {});
             0
         }
+        WM_TIMER if wp == EXTERNAL_SETTLE_TIMER => {
+            external_reorder::settle_timer();
+            0
+        }
+        WM_TIMER if wp == FOREGROUND_STAGE_TIMER => {
+            foreground_visual::timer();
+            0
+        }
         WM_TIMER if wp == PROOF_TIMER => {
             with(|s| s.accept_proof());
             0
@@ -1379,7 +1936,9 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
             with(|s| s.restore_badge_order());
             0
         }
-        RECHECK | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        _ if shell_rebuilt || matches!(m, RECHECK | WM_DISPLAYCHANGE | WM_SETTINGCHANGE) => {
+            foreground_visual::cancel();
+            external_reorder::cancel();
             DIRTY_GEOMETRY.store(false, Ordering::Release);
             EPOCH.fetch_add(1, Ordering::AcqRel);
             if m == RECHECK {
@@ -1388,10 +1947,17 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
                 surface::close();
             }
             with(|s| {
-                s.visible = None;
+                s.authorized = None;
                 s.pending = None;
-                s.foreground_retries = FOREGROUND_RETRIES;
-                ShowWindow(s.button, SW_HIDE);
+                LAST_FRAME.set(None);
+                clear_native_layout();
+                s.retry_attempt = 0;
+                if badge_child::local(s.button) {
+                    ShowWindow(s.button, SW_HIDE);
+                }
+                if shell_rebuilt {
+                    s.connect_shell();
+                }
                 KillTimer(h, PLACEMENT_TIMER);
                 if SetTimer(h, PLACEMENT_TIMER, 125, None) == 0 {
                     surface::close();
@@ -1532,112 +2098,174 @@ unsafe extern "system" fn editor_proc(h: HWND, m: u32, wp: usize, lp: isize) -> 
 }
 thread_local! {
     static ARM: Cell<bool> = const { Cell::new(false) };
-    static LEFT_PRESSED: Cell<bool> = const { Cell::new(false) };
-    static LAST_BADGE_CLICK: Cell<Option<(u32, i32, i32)>> = const { Cell::new(None) };
 }
 
-fn repeated_badge_click(
-    previous: Option<(u32, i32, i32)>,
-    click: (u32, i32, i32),
-    interval: u32,
-    bounds: (u32, u32),
-) -> bool {
-    previous.is_some_and(|(time, x, y)| {
-        click.0.wrapping_sub(time) <= interval
-            && click.1.abs_diff(x) <= bounds.0 / 2
-            && click.2.abs_diff(y) <= bounds.1 / 2
-    })
-}
-
-fn cancel_badge_click() {
-    LEFT_PRESSED.set(false);
+unsafe fn badge_is_current(hwnd: HWND) -> bool {
+    BUTTON_HANDLE.load(Ordering::Acquire) == hwnd as isize
+        && IsWindowVisible(hwnd) != 0
+        && LAST_FRAME.get().is_some_and(|frame| {
+            frame.matches(PanelGeometry::current())
+                && badge_child::matches(
+                    hwnd,
+                    frame.geometry.shell as HWND,
+                    frame.slot,
+                    frame.geometry.dpi,
+                )
+        })
 }
 unsafe fn badge_under_cursor(hwnd: HWND) -> bool {
     let mut pt = POINT::default();
-    IsWindowVisible(hwnd) != 0 && GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == hwnd
+    badge_is_current(hwnd) && GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == hwnd
+}
+
+// A visible icon is a hover anchor, not launch authorization. Check its
+// protected slot again before opening or accepting an action from a flyout.
+unsafe fn badge_anchor_current(hwnd: HWND) -> bool {
+    if NATIVE_VISUAL_CHECK.get()
+        || foreground_visual::active()
+        || external_reorder::settling()
+        || DIRTY_GEOMETRY.load(Ordering::Acquire)
+        || !badge_is_current(hwnd)
+        || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0
+    {
+        return false;
+    }
+    let Some(frame) = LAST_FRAME.get() else {
+        return false;
+    };
+    let shell = frame.geometry.shell as HWND;
+    let (x, y, width, height) = frame.slot;
+    let foreground = GetForegroundWindow();
+    !crate::placement::foreground_blocks_taskbar(foreground, shell)
+        && !foreground_visual::switcher(shell, foreground)
+        && WindowFromPoint(POINT {
+            x: x + width / 2,
+            y: y + height / 2,
+        }) == hwnd
+        && crate::placement::panel_overlays(shell, frame.geometry.panel).is_some_and(|windows| {
+            windows.iter().all(|(other, bounds)| {
+                *other == hwnd as isize || !bounds.intersects(frame.protected())
+            })
+        })
+        && foreground == GetForegroundWindow()
 }
 
 unsafe extern "system" fn button_proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let host = MAIN.load(Ordering::Acquire) as HWND;
     match m {
         WM_MOUSEMOVE => {
-            ARM.with(|a| {
-                if !a.get() && badge_under_cursor(h) {
-                    a.set(true);
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_HOVER | TME_LEAVE,
-                        hwndTrack: h,
-                        dwHoverTime: 170,
-                    };
-                    if TrackMouseEvent(&mut track) == 0 {
-                        a.set(false);
-                    } else {
-                        badge::hover(h, true);
+            if !ARM.get() && badge_anchor_current(h) && badge_under_cursor(h) {
+                ARM.with(|a| {
+                    if !a.get() {
+                        a.set(true);
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_HOVER | TME_LEAVE,
+                            hwndTrack: h,
+                            dwHoverTime: 170,
+                        };
+                        if TrackMouseEvent(&mut track) == 0 {
+                            a.set(false);
+                        } else {
+                            badge::hover(h, true);
+                        }
                     }
-                }
-            });
+                });
+            }
             0
         }
         WM_MOUSEHOVER => {
-            PostMessageW(host, HOVER, 0, 0);
+            if ARM.get()
+                && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+                && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
+                && badge_anchor_current(h)
+                && badge_under_cursor(h)
+            {
+                PostMessageW(host, HOVER, 0, EPOCH.load(Ordering::Acquire) as isize);
+            }
             0
         }
         WM_MOUSELEAVE => {
+            foreground_visual::clear_context_press();
             if ARM.replace(false) {
                 badge::hover(h, false);
             }
             0
         }
         WM_SHOWWINDOW if wp == 0 => {
+            foreground_visual::clear_context_press();
             ARM.set(false);
-            cancel_badge_click();
             DefWindowProcW(h, m, wp, lp)
         }
-        WM_LBUTTONDOWN => {
-            LEFT_PRESSED.set(true);
+        // Left-click, including double-click, is deliberately a no-op.
+        // Never translate it into a profile or editor command.
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_CANCELMODE => {
+            foreground_visual::clear_context_press();
             0
         }
-        WM_LBUTTONDBLCLK | WM_CANCELMODE | WM_NCDESTROY => {
-            cancel_badge_click();
-            DefWindowProcW(h, m, wp, lp)
+        WM_RBUTTONDOWN => {
+            foreground_visual::context_down(h, lp);
+            0
         }
-        WM_LBUTTONUP => {
-            if LEFT_PRESSED.replace(false)
-                && !DIRTY_GEOMETRY.load(Ordering::Acquire)
-                && badge_under_cursor(h)
-            {
-                let generation = EPOCH.load(Ordering::Acquire);
-                let mut point = POINT::default();
-                if GetCursorPos(&mut point) != 0 {
-                    // A placement refresh can hide and restore the badge
-                    // between clicks, so also classify the pair across that refresh.
-                    let click = (GetMessageTime() as u32, point.x, point.y);
-                    let bounds = (
-                        GetSystemMetrics(SM_CXDOUBLECLK).max(0) as u32,
-                        GetSystemMetrics(SM_CYDOUBLECLK).max(0) as u32,
-                    );
-                    if !repeated_badge_click(
-                        LAST_BADGE_CLICK.get(),
-                        click,
-                        GetDoubleClickTime(),
-                        bounds,
-                    ) && PostMessageW(host, CLICK, generation as usize, 0) != 0
-                    {
-                        LAST_BADGE_CLICK.set(Some(click));
-                    }
-                }
+        WM_RBUTTONUP => {
+            if foreground_visual::context_up(h, lp) {
+                PostMessageW(host, MENU, 0, EPOCH.load(Ordering::Acquire) as isize);
             }
             0
         }
-        // DefWindowProc translates a real WM_RBUTTONUP into WM_CONTEXTMENU.
-        // Consume only the latter so a single gesture cannot enqueue two menus.
+        WM_RBUTTONDBLCLK | WM_CAPTURECHANGED => {
+            foreground_visual::clear_context_press();
+            DefWindowProcW(h, m, wp, lp)
+        }
+        WM_NCDESTROY => {
+            foreground_visual::clear_context_press();
+            ARM.set(false);
+            if BUTTON_HANDLE
+                .compare_exchange(h as isize, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && !host.is_null()
+            {
+                request_recheck();
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_CONTEXTMENU => {
-            cancel_badge_click();
-            PostMessageW(host, MENU, usize::from(lp == -1), 0);
+            // The mouse route is the real logical-secondary UP above. Never
+            // duplicate it with a synthesized pointer context notification.
+            if lp == -1 && badge_anchor_current(h) {
+                foreground_visual::clear_context_press();
+                PostMessageW(host, MENU, 1, EPOCH.load(Ordering::Acquire) as isize);
+            }
             0
         }
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_MOUSEACTIVATE => {
+            // LMB never activates or dispatches anything. A genuine RMB on
+            // the verified child may use normal Windows activation to open
+            // its context menu. This permits delivery, not a launch or menu
+            // while foreground is NULL.
+            let shell = SHELL_HWND.load(Ordering::Acquire) as HWND;
+            let hit = lp as u32 & 0xffff;
+            let message = (lp as u32 >> 16) & 0xffff;
+            let foreground = GetForegroundWindow();
+            if message != WM_RBUTTONDOWN
+                || shell.is_null()
+                || wp != shell as usize
+                || hit != HTCLIENT
+                || NATIVE_VISUAL_CHECK.get()
+                || DIRTY_GEOMETRY.load(Ordering::Acquire)
+                || GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0
+                || !badge_under_cursor(h)
+                || (!foreground.is_null()
+                    && crate::placement::foreground_blocks_taskbar(foreground, shell))
+            {
+                foreground_visual::clear_context_press();
+                MA_NOACTIVATEANDEAT as isize
+            } else if foreground.is_null() {
+                MA_ACTIVATE as isize
+            } else {
+                DefWindowProcW(h, m, wp, lp)
+            }
+        }
         WM_PAINT => {
             ValidateRect(h, null());
             0
@@ -1755,39 +2383,32 @@ mod tests {
     }
 
     #[test]
-    fn pending_badge_click_retains_the_original_saved_profile() {
-        let profile = |id, name: &str| Profile {
-            id,
-            name: name.into(),
+    fn pending_selection_confirms_only_the_original_frame_and_generation() {
+        let profile = Profile {
+            id: 2,
+            name: "Second".into(),
             icon: ProfileIcon::Default,
-            apps: vec![AppEntry {
-                name: name.into(),
-                path: PathBuf::from(format!(r"C:\{name}.exe")),
-            }],
+            apps: Vec::new(),
         };
-        let mut config = Config {
-            primary: Some(1),
-            profiles: vec![profile(1, "A"), profile(2, "B")],
-            ..Config::default()
+        let frame = taskbar_frame::test_frame();
+        let placement = (7, frame.slot);
+        let gate = RunGate::new();
+        let selection = || PendingSelection {
+            placement,
+            frame,
+            profile: profile.clone(),
+            guard: gate.try_enter().unwrap(),
         };
-        let placement = (7, (0, 0, 24, 24));
-        let click = PendingClick::new(placement, &config);
-        let stale = PendingClick::new(placement, &config);
-        config.primary = Some(2);
-        config.profiles.remove(0);
-        assert_eq!(
-            click.confirm(placement).unwrap().profile.unwrap().apps[0].name,
-            "A"
-        );
-        assert!(stale.confirm((8, placement.1)).is_none());
-    }
-
-    #[test]
-    fn badge_click_pair_is_local_and_handles_timestamp_wrap() {
-        let last = Some((u32::MAX - 10, 100, 100));
-        assert!(repeated_badge_click(last, (10, 101, 100), 500, (4, 4)));
-        assert!(!repeated_badge_click(last, (10, 104, 100), 500, (4, 4)));
-        assert!(!repeated_badge_click(last, (501, 101, 100), 500, (4, 4)));
-        assert!(!repeated_badge_click(None, (10, 101, 100), 500, (4, 4)));
+        let selected = selection();
+        assert!(gate.try_enter().is_none());
+        let (profile, guard) = selected.confirm(placement, frame).unwrap();
+        assert_eq!(profile.id, 2);
+        assert!(gate.try_enter().is_none());
+        drop(guard);
+        assert!(selection().confirm((8, frame.slot), frame).is_none());
+        let mut changed = frame;
+        changed.backing[0] += 1;
+        assert!(selection().confirm(placement, changed).is_none());
+        assert!(gate.try_enter().is_some());
     }
 }

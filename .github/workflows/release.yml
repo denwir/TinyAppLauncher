@@ -60,9 +60,14 @@ jobs:
           Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           Get-Command rc.exe -ErrorAction Stop | Out-Null
+          Get-Command mt.exe -ErrorAction Stop | Out-Null
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
           $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$PWD=/source", "--remap-path-prefix=$cargoHome=/cargo") -join [char]31
           cargo build --locked --release
+          # Layered WS_CHILD requires the supportedOS compatibility manifest in this exact PE.
+          $exe = (Resolve-Path 'target/release/AppLauncher.exe').Path
+          mt.exe -nologo "-inputresource:$exe;#1" -out:target/child-manifest.xml
+          if ((Get-Content target/child-manifest.xml -Raw) -notmatch '8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a') { throw 'Windows 10 supportedOS missing' }
           python -B -m unittest discover -s scripts -p test_package_release.py
           $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:GITHUB_REF_NAME } else {
             'v' + (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version

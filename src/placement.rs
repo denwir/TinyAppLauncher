@@ -29,7 +29,7 @@ fn decode_uia_string(value: BSTR) -> Option<String> {
     String::try_from(value).ok()
 }
 
-fn r(a: RECT) -> Rect {
+pub(crate) fn r(a: RECT) -> Rect {
     Rect {
         left: a.left,
         top: a.top,
@@ -49,7 +49,7 @@ unsafe fn winrect(h: HWND) -> Option<Rect> {
     let mut a = RECT::default();
     (GetWindowRect(h, &mut a) != 0).then(|| r(a))
 }
-unsafe fn pid(h: HWND) -> u32 {
+pub(crate) unsafe fn pid(h: HWND) -> u32 {
     let mut p = 0;
     GetWindowThreadProcessId(h, &mut p);
     p
@@ -283,6 +283,21 @@ fn sample_points(rect: Rect) -> [POINT; 9] {
     })
 }
 
+/// A visual-only restack must still see the same Explorer windows at all
+/// nine points as the last unobstructed scan. This is not a UIA input proof.
+pub(crate) unsafe fn explorer_backing(shell: HWND, protected: Rect) -> Option<[isize; 9]> {
+    let explorer = pid(shell);
+    let mut hits = [0; 9];
+    for (i, pt) in sample_points(protected).into_iter().enumerate() {
+        let h = WindowFromPoint(pt);
+        if h.is_null() || explorer == 0 || GetAncestor(h, GA_ROOT) != shell || pid(h) != explorer {
+            return None;
+        }
+        hits[i] = h as isize;
+    }
+    Some(hits)
+}
+
 unsafe fn native_slot(
     shell: HWND,
     panel: Rect,
@@ -331,7 +346,7 @@ fn prefer_large_slot(
     })
 }
 
-unsafe fn taskbar_monitor(shell: HWND) -> Option<MONITORINFO> {
+pub(crate) unsafe fn taskbar_monitor(shell: HWND) -> Option<MONITORINFO> {
     let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONULL);
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,

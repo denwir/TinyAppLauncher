@@ -47,6 +47,32 @@ struct Submenu {
     trigger: HWND,
     rows: Vec<Row>,
 }
+#[derive(Clone, Copy)]
+struct ProfilePress {
+    row: HWND,
+    generation: u64,
+    start: usize,
+    foreground: HWND,
+    started: Instant,
+}
+
+impl ProfilePress {
+    fn matches(
+        self,
+        row: HWND,
+        generation: u64,
+        start: usize,
+        foreground: HWND,
+        now: Instant,
+    ) -> bool {
+        self.row == row
+            && self.generation == generation
+            && self.start == start
+            && self.foreground == foreground
+            && now.saturating_duration_since(self.started) <= Duration::from_secs(2)
+    }
+}
+
 struct Fly {
     hwnd: HWND,
     frame: HWND,
@@ -67,6 +93,7 @@ struct Fly {
     separator: Option<i32>,
     outside: u8,
     hot: HWND,
+    press: Option<ProfilePress>,
     down: bool,
     hold: bool,
     keyboard: bool,
@@ -93,7 +120,7 @@ impl Fly {
 }
 thread_local! {
     static FLY: RefCell<Option<Fly>> = const {RefCell::new(None)};
-    static NEXT: Cell<Option<(Action, u64, bool)>> = const {Cell::new(None)};
+    static NEXT: RefCell<Option<QueuedAction>> = const {RefCell::new(None)};
 }
 const FIRST: usize = 100;
 const PREV: usize = 1;
@@ -343,7 +370,34 @@ impl Page {
     }
 }
 
+pub(super) fn idle() -> bool {
+    NEXT.with(|n| n.try_borrow().is_ok_and(|v| v.is_none()))
+        && FLY.with(|v| v.try_borrow().is_ok_and(|state| state.is_none()))
+}
+
+// WinEvent delivery can reenter a native input handler. A synchronous
+// foreground rebind is permitted only when taking these cells is safe.
+pub(super) fn can_reset_intent() -> bool {
+    NEXT.with(|n| n.try_borrow_mut().is_ok()) && FLY.with(|f| f.try_borrow_mut().is_ok())
+}
+/// A keyboard-activated (or already active) existing flyout may itself
+/// become foreground. Preserve only this exact own surface, not any window
+/// of this process or an old external selection.
+pub(super) unsafe fn owns_active_foreground(fg: HWND) -> bool {
+    !fg.is_null()
+        && GetForegroundWindow() == fg
+        && crate::placement::pid(fg) == GetCurrentProcessId()
+        && GetAncestor(fg, GA_ROOT) == fg
+        && FLY.with(|v| {
+            v.try_borrow().is_ok_and(|v| {
+                v.as_ref()
+                    .is_some_and(|f| f.hwnd == fg && (f.keyboard || f.was_active))
+            })
+        })
+}
+
 pub(super) unsafe fn close() {
+    NEXT.with(|n| *n.borrow_mut() = None);
     dismiss(false);
 }
 
@@ -370,10 +424,56 @@ unsafe fn dismiss(restore_focus: bool) {
         DeleteObject(f.symbols);
     }
 }
-pub(super) fn take_action() -> Option<(Action, bool)> {
-    let (action, generation, keyboard) = NEXT.take()?;
-    (EPOCH.load(Ordering::Acquire) == generation && !DIRTY_GEOMETRY.load(Ordering::Acquire))
-        .then_some((action, keyboard))
+pub(super) struct QueuedAction {
+    pub action: Action,
+    pub keyboard: bool,
+    pub guard: Option<RunGuard<'static>>,
+    generation: u64,
+}
+impl QueuedAction {
+    fn current(self, generation: u64, dirty: bool) -> Option<Self> {
+        (self.generation == generation && !dirty).then_some(self)
+    }
+}
+pub(super) fn take_action() -> Option<QueuedAction> {
+    NEXT.with(|n| n.borrow_mut().take())?.current(
+        EPOCH.load(Ordering::Acquire),
+        DIRTY_GEOMETRY.load(Ordering::Acquire),
+    )
+}
+
+/// Retain only the paint of the same already open picker/menu during a
+/// bounded reciprocal order race. No old press or queued launch survives.
+pub(super) fn pause_for_native_settle(
+    generation: u64,
+    anchor: Slot,
+    badge: HWND,
+    deadline: Instant,
+) -> bool {
+    NEXT.with(|n| *n.borrow_mut() = None);
+    FLY.with(|v| {
+        let Ok(mut state) = v.try_borrow_mut() else {
+            return false;
+        };
+        if let Some(f) = state.as_mut() {
+            if f.gen != generation
+                || f.anchor != anchor
+                || f.badge != badge
+                || f.submenu.is_some()
+                || f.recheck_deadline.is_some()
+            {
+                return false;
+            }
+            let pressed = f.press.take().map(|p| p.row);
+            f.recheck_deadline = Some(deadline);
+            if let Some(row) = pressed {
+                unsafe {
+                    InvalidateRect(row, null(), 0);
+                }
+            }
+        }
+        true
+    })
 }
 
 /// Keep only the context menu above the bar while checking the anchor again.
@@ -636,6 +736,160 @@ unsafe extern "system" fn menu_button_proc(
     DefSubclassProc(h, m, wp, lp)
 }
 
+// The native button gives its normal accessible name and appearance. A
+// pointer launch, however, requires a real press/release on this exact row,
+// not merely a WM_COMMAND/BN_CLICKED containing a numeric control id.
+unsafe fn picker_anchor_current(f: &Fly) -> bool {
+    let foreground = GetForegroundWindow();
+    !f.page.is_menu()
+        && f.gen == EPOCH.load(Ordering::Acquire)
+        && f.recheck_deadline.is_none()
+        && LAST_FRAME.get().is_some_and(|frame| frame.slot == f.anchor)
+        && badge_anchor_current(f.badge)
+        && IsWindowVisible(f.hwnd) != 0
+        && GetAncestor(f.hwnd, GA_ROOT) == f.hwnd
+        && (foreground == f.previous_foreground || f.contains_window(foreground))
+}
+
+unsafe fn picker_row_current(f: &Fly, row: HWND) -> bool {
+    f.children.contains(&row)
+        && IsWindowVisible(row) != 0
+        && IsWindowEnabled(row) != 0
+        && GetParent(row) == f.hwnd
+        && GetAncestor(row, GA_ROOT) == f.hwnd
+        && row_for_id(f, GetDlgCtrlID(row) as usize)
+            .is_some_and(|r| matches!(r.action, Action::Profile(_)))
+        && picker_anchor_current(f)
+}
+
+unsafe fn picker_row_hit(row: HWND) -> bool {
+    let mut point = POINT::default();
+    let message = GetMessagePos();
+    let queued = POINT {
+        x: message as i16 as i32,
+        y: (message >> 16) as i16 as i32,
+    };
+    GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == row && WindowFromPoint(queued) == row
+}
+
+unsafe extern "system" fn picker_button_proc(
+    h: HWND,
+    m: u32,
+    wp: usize,
+    lp: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    if !matches!(
+        m,
+        WM_MOUSEACTIVATE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_MOUSELEAVE
+            | WM_CANCELMODE
+            | WM_CAPTURECHANGED
+            | WM_NCDESTROY
+    ) {
+        return DefSubclassProc(h, m, wp, lp);
+    }
+    let profile = FLY.with(|v| {
+        v.borrow().as_ref().is_some_and(|f| {
+            f.children.contains(&h)
+                && row_for_id(f, GetDlgCtrlID(h) as usize)
+                    .is_some_and(|r| matches!(r.action, Action::Profile(_)))
+        })
+    });
+    if m == WM_NCDESTROY {
+        RemoveWindowSubclass(h, Some(picker_button_proc), id);
+    }
+    if !profile {
+        return DefSubclassProc(h, m, wp, lp);
+    }
+    match m {
+        WM_MOUSEACTIVATE => {
+            if FLY.with(|v| {
+                v.borrow().as_ref().is_some_and(|f| {
+                    let mut point = POINT::default();
+                    picker_row_current(f, h)
+                        && GetCursorPos(&mut point) != 0
+                        && WindowFromPoint(point) == h
+                        && lp as u16 == HTCLIENT as u16
+                        && (lp >> 16) as u16 == WM_LBUTTONDOWN as u16
+                })
+            }) {
+                MA_NOACTIVATE as isize
+            } else {
+                MA_NOACTIVATEANDEAT as isize
+            }
+        }
+        WM_LBUTTONDOWN => {
+            FLY.with(|v| {
+                if let Some(f) = v.borrow_mut().as_mut() {
+                    f.press = None;
+                    if picker_row_current(f, h)
+                        && picker_row_hit(h)
+                        && GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                    {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: h,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut track) != 0 {
+                            f.press = Some(ProfilePress {
+                                row: h,
+                                generation: f.gen,
+                                start: f.start,
+                                foreground: GetForegroundWindow(),
+                                started: Instant::now(),
+                            });
+                            InvalidateRect(h, null(), 0);
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            let selected = FLY.with(|v| {
+                let mut state = v.borrow_mut();
+                let f = state.as_mut()?;
+                let press = f.press.take()?;
+                (press.matches(h, f.gen, f.start, GetForegroundWindow(), Instant::now())
+                    && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+                    && GetAsyncKeyState(VK_ESCAPE as i32) == 0
+                    && picker_row_current(f, h)
+                    && picker_row_hit(h))
+                .then(|| GetDlgCtrlID(h) as usize)
+            });
+            if let Some(selected) = selected {
+                fire(selected, true);
+            } else {
+                InvalidateRect(h, null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE | WM_CANCELMODE | WM_CAPTURECHANGED | WM_LBUTTONDBLCLK | WM_NCDESTROY => {
+            FLY.with(|v| {
+                if let Some(f) = v.borrow_mut().as_mut() {
+                    if f.press.is_some_and(|p| p.row == h) {
+                        f.press = None;
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+            });
+            if m == WM_LBUTTONDBLCLK {
+                0
+            } else {
+                DefSubclassProc(h, m, wp, lp)
+            }
+        }
+        _ => DefSubclassProc(h, m, wp, lp),
+    }
+}
+
 unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT, menu: bool) -> HWND {
     let b = CreateWindowExW(
         0,
@@ -652,7 +906,12 @@ unsafe fn add_button(h: HWND, id: usize, name: &str, r: RECT, font: HFONT, menu:
         null(),
     );
     if !b.is_null() {
-        if menu && SetWindowSubclass(b, Some(menu_button_proc), 1, 0) == 0 {
+        let installed = if menu {
+            SetWindowSubclass(b, Some(menu_button_proc), 1, 0)
+        } else {
+            SetWindowSubclass(b, Some(picker_button_proc), 1, 0)
+        };
+        if installed == 0 {
             DestroyWindow(b);
             return null_mut();
         }
@@ -665,6 +924,7 @@ unsafe fn children() {
     let prev = FLY.with(|v| {
         let mut state = v.borrow_mut();
         let f = state.as_mut()?;
+        f.press = None;
         Some((
             std::mem::take(&mut f.children),
             std::mem::replace(&mut f.tooltip, null_mut()),
@@ -880,6 +1140,10 @@ pub(super) unsafe fn open_menu_page(
 
 unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keyboard: bool) {
     close();
+    // Discard a previous Escape transition; do not open under a held key.
+    if GetAsyncKeyState(VK_ESCAPE as i32) < 0 {
+        return;
+    }
     let menu = page.is_menu();
     let mut anchor = RECT::default();
     let mut mi = MONITORINFO {
@@ -962,11 +1226,11 @@ unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keybo
     let x =
         ((anchor.left + anchor.right - width) / 2).clamp(mi.rcWork.left, mi.rcWork.right - width);
     let y = (anchor.top.min(mi.rcWork.bottom) - u(5) - height).max(mi.rcWork.top);
-    let activate = menu || keyboard;
+    let activate = keyboard;
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW
             | WS_EX_TOPMOST
-            | if activate || grid {
+            | if menu || activate {
                 0
             } else {
                 WS_EX_NOACTIVATE
@@ -1040,6 +1304,7 @@ unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keybo
             separator,
             outside: 0,
             hot: null_mut(),
+            press: None,
             down: (GetAsyncKeyState(VK_LBUTTON as i32) | GetAsyncKeyState(VK_RBUTTON as i32)) < 0,
             hold: false,
             keyboard,
@@ -1082,7 +1347,7 @@ unsafe fn show(badge: HWND, c: &Config, layout: ProfileLayout, page: Page, keybo
         close();
     }
 }
-unsafe fn fire(id: usize) {
+unsafe fn fire(id: usize, profile_gesture: bool) {
     let current = EPOCH.load(Ordering::Acquire);
     if DIRTY_GEOMETRY.load(Ordering::Acquire) {
         return;
@@ -1102,14 +1367,34 @@ unsafe fn fire(id: usize) {
             }
             return Some(None);
         }
-        row_for_id(f, id).map(|r| Some((r.action, f.keyboard)))
+        row_for_id(f, id)
+            .filter(|r| !matches!(r.action, Action::Profile(_)) || profile_gesture)
+            .map(|r| Some((r.action, f.keyboard)))
     });
     match act {
         Some(None) => children(),
         Some(Some((action, keyboard))) => {
+            // Atomically admit a real gesture here, before posting to the host
+            // or running an independent proof. A busy click is never queued
+            // for a launch that might become free later. Non-profile actions
+            // do not reserve the run gate.
+            let guard = if matches!(action, Action::Profile(_)) {
+                GATE.try_enter()
+            } else {
+                None
+            };
             dismiss(matches!(action, Action::Placement(_) | Action::Layout(_)));
-            NEXT.set(Some((action, current, keyboard)));
-            PostMessageW(MAIN.load(Ordering::Acquire) as HWND, SELECT, 0, 0);
+            NEXT.with(|n| {
+                *n.borrow_mut() = Some(QueuedAction {
+                    action,
+                    generation: current,
+                    keyboard,
+                    guard,
+                })
+            });
+            if PostMessageW(MAIN.load(Ordering::Acquire) as HWND, SELECT, 0, 0) == 0 {
+                NEXT.with(|n| *n.borrow_mut() = None);
+            }
         }
         None => (),
     }
@@ -1152,6 +1437,13 @@ unsafe fn timer() {
         let Some(f) = guard.as_mut() else {
             return false;
         };
+        if !f.page.is_menu()
+            && !(external_reorder::retains_picker()
+                && f.recheck_deadline.is_some_and(|d| Instant::now() < d))
+            && !picker_anchor_current(f)
+        {
+            return true;
+        }
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt) == 0 {
             return true;
@@ -1214,7 +1506,7 @@ unsafe fn timer() {
         }
         f.recheck_deadline
             .is_some_and(|deadline| deadline <= Instant::now())
-            || GetAsyncKeyState(VK_ESCAPE as i32) < 0
+            || GetAsyncKeyState(VK_ESCAPE as i32) != 0
             || f.inactive_ticks >= 2
             || (new_down && !inside)
             || (!f.page.is_menu() && !f.hold && f.outside >= 4)
@@ -1280,7 +1572,7 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
     if page.is_menu() && matches!(key, VK_LEFT | VK_RIGHT) {
         menu_input(null_mut(), true);
         if key == VK_LEFT && matches!(page, Page::Placement | Page::Layout) && start == 0 {
-            fire(FIRST);
+            fire(FIRST, false);
         } else if key == VK_RIGHT
             && page == Page::Context
             && FLY.with(|v| {
@@ -1292,7 +1584,7 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
                 })
             })
         {
-            fire(GetDlgCtrlID(GetFocus()) as usize);
+            fire(GetDlgCtrlID(GetFocus()) as usize, false);
         }
         return true;
     }
@@ -1328,11 +1620,17 @@ pub(super) unsafe fn pretranslate(msg: &MSG) -> bool {
         });
         return true;
     }
-    if key == VK_RETURN {
+    if key == VK_RETURN || (!page.is_menu() && key == VK_SPACE) {
         menu_input(null_mut(), true);
-        let id = GetDlgCtrlID(GetFocus());
+        let focus = GetFocus();
+        let id = GetDlgCtrlID(focus);
+        let profile_gesture = FLY.with(|v| {
+            v.borrow()
+                .as_ref()
+                .is_some_and(|f| GetForegroundWindow() == f.hwnd && picker_row_current(f, focus))
+        });
         if id > 0 {
-            fire(id as usize);
+            fire(id as usize, profile_gesture);
         }
         return true;
     }
@@ -1421,7 +1719,8 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
                     let u = |n| px(n, f.dpi);
                     let menu = f.page.is_menu();
                     let focus = d.itemState & ODS_FOCUS != 0 && (!menu || f.keyboard);
-                    let pressed = d.itemState & ODS_SELECTED != 0;
+                    let pressed = d.itemState & ODS_SELECTED != 0
+                        || f.press.is_some_and(|p| p.row == d.hwndItem);
                     let hot = if menu {
                         f.hot == d.hwndItem
                     } else {
@@ -1577,7 +1876,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
         }
         WM_COMMAND => {
             if (wp >> 16) == 0 {
-                fire(wp & 0xffff);
+                fire(wp & 0xffff, false);
             }
             0
         }
@@ -1592,7 +1891,9 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
         WM_LBUTTONDOWN => {
             let first = FLY.with(|v| {
                 let mut state = v.borrow_mut();
-                let f = state.as_mut().filter(|f| f.hwnd == h && f.grid)?;
+                let f = state
+                    .as_mut()
+                    .filter(|f| f.hwnd == h && f.grid && GetForegroundWindow() == h)?;
                 f.hold = true;
                 f.children.first().copied()
             });
@@ -1602,17 +1903,10 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
             0
         }
         WM_MOUSEACTIVATE => FLY.with(|v| {
-            if v.borrow().as_ref().is_some_and(|f| {
-                f.hwnd == h
-                    && (f.page.is_menu()
-                        || (f.grid
-                            && lp as u16 == HTCLIENT as u16
-                            && (lp >> 16) as u16 == WM_LBUTTONDOWN as u16
-                            && {
-                                let mut point = POINT::default();
-                                GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == h
-                            }))
-            }) {
+            if v.borrow()
+                .as_ref()
+                .is_some_and(|f| f.hwnd == h && f.page.is_menu())
+            {
                 MA_ACTIVATE as isize
             } else {
                 MA_NOACTIVATE as isize
@@ -1654,6 +1948,64 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reentrant_foreground_reset_cannot_borrow_live_surface_or_queue() {
+        assert!(can_reset_intent());
+        FLY.with(|f| {
+            let _borrow = f.borrow_mut();
+            assert!(!can_reset_intent());
+        });
+        NEXT.with(|n| {
+            let _borrow = n.borrow_mut();
+            assert!(!can_reset_intent());
+        });
+        assert!(can_reset_intent());
+    }
+
+    #[test]
+    fn queued_profile_reservation_is_not_recreated_after_busy_or_stale() {
+        static GATE_FIXTURE: RunGate = RunGate::new();
+        let admitted = GATE_FIXTURE.try_enter().unwrap();
+        let busy = QueuedAction {
+            action: Action::Profile(1),
+            keyboard: false,
+            generation: 7,
+            guard: GATE_FIXTURE.try_enter(),
+        };
+        drop(admitted);
+        assert!(busy.current(7, false).unwrap().guard.is_none());
+        let stale = QueuedAction {
+            action: Action::Profile(1),
+            keyboard: false,
+            generation: 7,
+            guard: GATE_FIXTURE.try_enter(),
+        };
+        assert!(GATE_FIXTURE.try_enter().is_none());
+        assert!(stale.current(8, false).is_none());
+        assert!(GATE_FIXTURE.try_enter().is_some());
+    }
+
+    #[test]
+    fn profile_press_rejects_stale_row_page_generation_foreground_and_time() {
+        let start = Instant::now();
+        let row = 1usize as HWND;
+        let foreground = 2usize as HWND;
+        let other = 3usize as HWND;
+        let press = ProfilePress {
+            row,
+            generation: 7,
+            start: 5,
+            foreground,
+            started: start,
+        };
+        assert!(press.matches(row, 7, 5, foreground, start + Duration::from_secs(2)));
+        assert!(!press.matches(other, 7, 5, foreground, start));
+        assert!(!press.matches(row, 8, 5, foreground, start));
+        assert!(!press.matches(row, 7, 6, foreground, start));
+        assert!(!press.matches(row, 7, 5, other, start));
+        assert!(!press.matches(row, 7, 5, foreground, start + Duration::from_millis(2001)));
+    }
 
     #[test]
     fn grid_arrows_respect_row_edges_and_the_incomplete_last_row() {
